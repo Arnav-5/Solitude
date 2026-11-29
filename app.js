@@ -298,14 +298,14 @@ async function send() {
   if (!state.msgs.find(x => x.id === data.id)) state.msgs.push(data);
   renderMsgs(true);
 }
-async function upload(file) {
+async function upload(file, caption) {
   if (!state.roomId) return;
   if (file.size > 10 * 1048576) return toast('Max file size is 10 MB');
   toast('Uploading…');
   const path = `${state.user.id}/${state.roomId}/${crypto.randomUUID()}-${file.name.replace(/[^\w.\-]+/g, '_')}`;
   const { error } = await sb.storage.from('attachments').upload(path, file, { contentType: file.type || 'application/octet-stream' });
   if (error) return toast(error.message);
-  const cap = $('#text').value.trim(); if (!state.editing) { $('#text').value = ''; }
+  const cap = caption ?? $('#text').value.trim(); if (caption === undefined && !state.editing) { $('#text').value = ''; }
   const { data, error: e2 } = await sb.from('messages').insert({
     room_id: state.roomId, type: file.type.startsWith('image/') ? 'image' : 'file', content: cap,
     file_path: path, file_name: file.name, file_type: file.type, file_size: file.size
@@ -339,9 +339,56 @@ function subscribe() {
 function unsubscribe() { if (state.ch) { sb.removeChannel(state.ch); state.ch = null; } }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && state.user) { loadRooms(); loadMsgs(); } });
 
+/* ---------- SHARE TARGET (receive files/text from other apps) ---------- */
+const shareKey = k => new URL('_share/' + k, location.href).href;
+async function handleShare() {
+  history.replaceState({}, '', location.pathname);
+  const c = await caches.open('solitude-share');
+  const mr = await c.match(shareKey('meta')); if (!mr) return;
+  const meta = await mr.json(), files = [];
+  for (let i = 0; i < meta.count; i++) {
+    const r = await c.match(shareKey(i)); if (!r) continue;
+    const b = await r.blob();
+    files.push(new File([b], decodeURIComponent(r.headers.get('X-Name') || 'file'), { type: b.type }));
+  }
+  await caches.delete('solitude-share');
+  const text = [...new Set([meta.title, meta.text, meta.url].filter(Boolean))].join('\n');
+  if (!files.length && !text) return;
+
+  const save = async id => {
+    await openRoom(id);
+    if (files.length) { let first = true; for (const f of files) { await upload(f, first ? text : ''); first = false; } }
+    else {
+      const { data, error } = await sb.from('messages').insert({ room_id: id, type: 'text', content: text }).select().single();
+      if (error) return toast(error.message);
+      if (!state.msgs.find(x => x.id === data.id)) state.msgs.push(data);
+      renderMsgs(true); toast('Saved');
+    }
+  };
+  const rs = [...state.rooms].sort((a, b) => (b.pinned - a.pinned) || (new Date(b.last_at) - new Date(a.last_at)));
+  const m = modal(`<h3>Save to Solitude</h3>
+    <p class="muted">${files.length ? files.length + ' file' + (files.length > 1 ? 's' : '') : ''}${files.length && text ? ' + ' : ''}${text ? 'text' : ''}</p>
+    ${text ? `<div class="prev" style="white-space:pre-wrap;max-height:80px;overflow:auto">${esc(text)}</div>` : ''}
+    <p class="lbl">Choose a room</p>
+    <div style="max-height:40dvh;overflow:auto;border:1px solid var(--line);border-radius:12px">${rs.map(roomRow).join('')}</div>
+    <button class="btn ghost block" id="shNew">＋ New room</button>
+    <button class="btn ghost block" id="shCancel">Cancel</button>`);
+  m.onclick = e => {
+    const b = e.target.closest('[data-room]'); if (b) { m.remove(); save(b.dataset.room); }
+    else if (e.target === m || e.target.id === 'shCancel') m.remove();
+  };
+  $('#shNew', m).onclick = async () => {
+    const name = (prompt('Room name?') || '').trim(); if (!name) return;
+    const { data, error } = await sb.from('rooms').insert({ name, color: COLORS[0], icon: ICONS[0] }).select().single();
+    if (error) return toast(error.message);
+    m.remove(); await loadRooms(); save(data.id);
+  };
+}
+
 /* ---------- BOOT ---------- */
 async function start(user) {
   state.user = user; showApp(); await loadRooms(); subscribe();
+  if (new URLSearchParams(location.search).has('share')) handleShare();
 }
 function stop() {
   unsubscribe(); Object.assign(state, { user: null, rooms: [], roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
