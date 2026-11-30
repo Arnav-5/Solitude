@@ -1,10 +1,12 @@
 {
+  "id": "./",
   "name": "Solitude",
   "short_name": "Solitude",
   "description": "Your quiet, personal messaging workspace",
-  "start_url": "./index.html",
+  "start_url": "./",
   "scope": "./",
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#f4f1e4",
   "theme_color": "#6c5ce7",
   "icons": [
