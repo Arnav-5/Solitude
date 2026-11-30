@@ -1,7 +1,11 @@
-const C = 'solitude-v3';
+const C = 'solitude-v4';
 const SHARE = 'solitude-share';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'config.js', 'manifest.json', 'favicon.png', 'icon-192.png', 'icon-512.png'];
-self.addEventListener('install', e => { e.waitUntil(caches.open(C).then(c => c.addAll(SHELL))); self.skipWaiting(); });
+// Cache each file separately so ONE missing file can never stop the service worker from installing
+self.addEventListener('install', e => {
+  e.waitUntil(caches.open(C).then(c => Promise.allSettled(SHELL.map(f => c.add(f)))));
+  self.skipWaiting();
+});
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== C && x !== SHARE).map(x => caches.delete(x)))));
   self.clients.claim();
