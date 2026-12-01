@@ -86,3 +86,13 @@ img.att{display:block;max-width:100%;max-height:260px;min-height:60px;border-rad
 /* hide install buttons once the app is installed / running standalone */
 @media (display-mode: standalone){.install-btn{display:none!important}}
 body.installed .install-btn{display:none!important}
+
+
+.login-tagline {
+  font-size: 0.9rem;
+  line-height: 1.5;
+  text-align: center;
+  opacity: 0.78;
+  max-width: 340px;
+  margin: 0 auto 1.25rem;
+}
