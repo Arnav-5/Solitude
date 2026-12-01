@@ -77,9 +77,6 @@ async function installApp() {
 document.addEventListener('click', e => { if (e.target.closest('.install-btn')) installApp(); });
 
 
-<p class="login-tagline">
-  Quit scrolling through 500 self-texts just to find one PDF—give every part of your life its own room.
-</p>
 
 /* ---------- AUTH (username + password; username is mapped to a hidden email) ---------- */
 const mail = u => `${u.trim().toLowerCase()}@solitude.app`;
