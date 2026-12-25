@@ -66,7 +66,7 @@ create trigger messages_touch_room after insert on public.messages
 
 -- 5. STORAGE BUCKET (private) + POLICIES (files live in <user_id>/<room_id>/...)
 insert into storage.buckets (id, name, public, file_size_limit)
-values ('attachments', 'attachments', false, 10485760)
+values ('attachments', 'attachments', false, 52428800)
 on conflict (id) do nothing;
 
 create policy "files: read own" on storage.objects for select to authenticated

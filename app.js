@@ -776,10 +776,11 @@ async function send() {
   const { error } = await addMessage(roomId, { type: 'text', content: t });
   if (error) restoreText(roomId, t);
 }
+const MAX_MB = 50; // per file. The attachments bucket in Supabase has its own limit, which must be at least this.
 // Returns true once the file and its message are both saved.
 async function upload(file, caption, roomId = state.roomId) {
   if (!roomId) return false;
-  if (file.size > 10 * 1048576) { toast('Max file size is 10 MB'); return false; }
+  if (file.size > MAX_MB * 1048576) { toast(`Max file size is ${MAX_MB} MB`); return false; }
   // Take the caption now, so text typed while the file uploads stays in the box.
   let cap = caption ?? '';
   if (caption === undefined && !state.editing) { cap = $('#text').value.trim(); setBox(''); }
@@ -787,7 +788,7 @@ async function upload(file, caption, roomId = state.roomId) {
   // Browsers and other apps do not know every type. An APK often arrives as a zip or an unknown file, and phones need its real type to install it.
   const type = /\.apk$/i.test(file.name) ? 'application/vnd.android.package-archive' : file.type || (/\.hei[cf]$/i.test(file.name) ? 'image/heic' : '');
   const sent = type === file.type ? file : file.slice(0, file.size, type); // a file is stored under its own type, whatever contentType says
-  toast('Uploading…');
+  toast('Uploading… Keep Solitude open.', 3600e3); // stays until the upload has ended, because a big file can take minutes
   const path = `${state.user.id}/${roomId}/${crypto.randomUUID()}/${file.name.replace(/[^\w.\-]+/g, '_')}`;
   // A dropped connection makes upload() throw instead of returning an error, so catch both.
   const { error } = await sb.storage.from('attachments').upload(path, sent, { contentType: type || 'application/octet-stream' }).catch(error => ({ error }));
@@ -1002,7 +1003,7 @@ async function handleShare() {
       if (error) return restoreText(id, left);
       toast('Saved');
     }
-    if (failed) toast(`${failed} of ${files.length} file${files.length > 1 ? 's' : ''} could not be saved (max 10 MB each)`);
+    if (failed) toast(`${failed} of ${files.length} file${files.length > 1 ? 's' : ''} could not be saved (max ${MAX_MB} MB each)`);
   };
   const ask = () => {
     // The inbox is offered even before it has been made.
