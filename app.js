@@ -47,7 +47,7 @@ const fmtSize = n => n == null ? '' : n === 1 ? '1 byte' : n < 1024 ? n + ' byte
 const COLORS = ['#6c5ce7', '#e17055', '#00b894', '#0984e3', '#e84393', '#fdcb6e', '#636e72', '#d63031'];
 const ICONS = ['💬', '📝', '💡', '🔗', '📚', '💼', '🏠', '🎯', '🛒', '✈️', '🎵', '💰', '❤️', '🔬', '🎨', '⭐'];
 const app = $('#app');
-const state = { user: null, inbox: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgsState: 'loading', msgs: [], filter: 'all', q: '', gq: '', results: [], sel: null, editing: null, ch: null };
+const state = { user: null, inbox: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgsState: 'loading', msgs: [], filter: 'all', q: '', gq: '', results: [], sel: null, editing: null, ch: null, today: false, tasks: [], tasksState: 'loading' };
 const urls = {};
 const drafts = {}, edits = {}; // unsent text and unfinished edits, kept per room id (and the quick box's text under the user's id)
 const sentAt = {}; // message id -> number of the latest load when it was sent
@@ -89,12 +89,19 @@ function toast(t, ms = 2500) {
 }
 
 /* ---------- BACK AND FORWARD ---------- */
-// Each browser history entry says what it shows: { room } for a room, plus one of these for a pop-up:
+// Each browser history entry says what it shows: { room } for a room, { today } for Today, or both for a room
+// that was opened from Today, so that Back returns there. Plus one of these for a pop-up:
 //   pop: a pop-up is open, so Back closes it and nothing else
 //   dup: the pop-up was closed another way, so this entry shows the same as the one before it, and Back skips it
 let here = history.state || {};
 function setHere(entry, how = 'replaceState', url) { here = entry; history[how](entry, '', url); }
-if (here.pop) setHere({ room: here.room, dup: true }); // the page was refreshed with a pop-up open
+const place = e => ({ room: e.room, today: e.today }); // an entry without its pop-up
+// Rooms and Today take each other's place in the history, so Back always leads to the room list.
+function switchTo(entry) {
+  const open = here.room || here.today;
+  setHere(open && here.dup ? { ...entry, dup: true } : entry, open || here.dup ? 'replaceState' : 'pushState');
+}
+if (here.pop) setHere({ ...place(here), dup: true }); // the page was refreshed with a pop-up open
 function modal(html) {
   const m = document.createElement('div'); m.className = 'modal';
   m.innerHTML = `<div class="sheet">${html}</div>`;
@@ -102,24 +109,26 @@ function modal(html) {
   m.remove = () => {
     if (!m.isConnected) return;
     Element.prototype.remove.call(m);
-    if (here.pop) setHere({ room: here.room, dup: true });
+    if (here.pop) setHere({ ...place(here), dup: true });
   };
   document.body.append(m);
-  setHere({ room: here.room, pop: true }, here.pop || here.dup ? 'replaceState' : 'pushState');
+  setHere({ ...place(here), pop: true }, here.pop || here.dup ? 'replaceState' : 'pushState');
   return m;
 }
 window.addEventListener('popstate', () => {
   const left = here; here = history.state || {};
-  if (left.dup) { setHere({ room: left.room }); return history.back(); }
+  if (left.dup) { setHere(place(left)); return history.back(); }
   const open = $$('.modal');
   if (open.length) {
     open.forEach(m => m.remove());
-    if (left.pop) return setHere({ room: state.roomId ?? undefined }); // stay where the pop-up was opened
+    if (left.pop) return left.room && !state.roomId ? history.back() // the room has been deleted, so go back past it
+      : setHere({ ...place(left), room: state.roomId ?? undefined }); // stay where the pop-up was opened
   }
-  if (here.pop) setHere({ room: here.room, dup: true }); // Forward, to a pop-up that has closed
+  if (here.pop) setHere({ ...place(here), dup: true }); // Forward, to a pop-up that has closed
   if (!state.user) return;
   if (here.room && roomOf(here.room)) { if (here.room !== state.roomId) openRoom(here.room); }
-  else if (state.roomId) closeRoom();
+  else if (here.today) { if (!state.today) openToday(); }
+  else if (state.roomId || state.today) closeRoom();
 });
 
 /* ---------- INSTALL BUTTON (shows whenever app is not yet installed) ---------- */
@@ -230,6 +239,10 @@ function showApp() {
         <button class="ic send" title="Send">➤</button>
       </form>
     </section>
+    <section id="today" hidden style="display:flex;flex-direction:column;min-height:0;flex:1">
+      <header class="bar"><button class="ic back" id="tBack">←</button>${TODAY_ICON}<div class="grow"><b>Today</b><div class="prev" id="tInfo"></div></div></header>
+      <div class="list" id="tasks"></div>
+    </section>
   </main></div>`;
   bind(); syncInstall();
 }
@@ -242,7 +255,13 @@ function bind() {
   });
   $('#back').onclick = () => here.room ? history.back() : closeRoom();
   let gt; $('#gsearch').oninput = e => { clearTimeout(gt); gt = setTimeout(() => globalSearch(e.target.value.trim()), 250); };
-  $('#roomList').onclick = e => { const b = e.target.closest('[data-room]'); if (b) openRoom(b.dataset.room, b.dataset.msg); };
+  $('#roomList').onclick = e => {
+    if (e.target.closest('[data-today]')) return openToday();
+    const b = e.target.closest('[data-room]'); if (b) openRoom(b.dataset.room, b.dataset.msg);
+  };
+  $('#tBack').onclick = () => here.today ? history.back() : closeRoom();
+  $('#tasks').onchange = e => busy(() => tickTask(e.target));
+  $('#tasks').onclick = e => { const t = e.target.closest('button') && taskAt(e.target); if (t) openRoom(t.room_id, t.id, true); };
   $('#rSearchBtn').onclick = () => { const w = $('#rSearchWrap'); w.hidden = !w.hidden; if (!w.hidden) $('#rsearch').focus(); else { $('#rsearch').value = ''; state.q = ''; renderMsgs(); } };
   $('#rsearch').oninput = e => { state.q = e.target.value.trim(); renderMsgs(); };
   $('#rMenu').onclick = roomMenu;
@@ -280,10 +299,12 @@ function retryLater() {
   clearTimeout(retryLater.t);
   retryLater.t = setTimeout(() => {
     if (state.roomsFailed) loadRooms(true);
+    else if (state.tasksState === 'failed') loadTasks();
     if (state.msgsState === 'failed') loadMsgs(false, true);
   }, 10e3);
 }
 async function loadRooms(quiet) {
+  loadTasks();
   const seq = loadRooms.seq = (loadRooms.seq || 0) + 1;
   // Get each room with its newest message, so the preview always shows what is really there.
   let { data, error } = await sb.from('rooms').select('*,messages(id,type,content,file_name)')
@@ -299,7 +320,7 @@ async function loadRooms(quiet) {
   state.rooms = data.filter(r => !gone.has(r.id)).map(({ messages, ...r }) => ({ ...r, newest: messages?.[0]?.id, preview: messages ? previewOf(messages[0]) : r.last_preview }));
   if (state.rooms.some(r => gone.has(r.newest))) setTimeout(loadRooms, 1000, true); // deleted while this was loading
   if (state.roomId) { roomOf() ? setHeader() : leaveRoom(); }
-  renderRooms();
+  renderRooms(); renderToday();
   const then = state.onRooms; state.onRooms = null; if (then) await then();
   return true;
 }
@@ -342,7 +363,7 @@ function renderRooms() {
     return;
   }
   const rs = sortedRooms();
-  box.innerHTML = rs.length ? rs.map(roomRow).join('')
+  box.innerHTML = rs.length ? todayRow() + rs.map(roomRow).join('')
     : state.roomsFailed ? '<div class="empty">Could not load your rooms.<br>They are safe and will show here when you are online.</div>'
     : '<div class="empty">No rooms yet.<br>Tap ＋ to create one, or write a quick thought below.</div>';
 }
@@ -404,24 +425,25 @@ function roomMenu() {
     }
   });
 }
-async function openRoom(id, hl) {
+async function openRoom(id, hl, fromToday) {
   const moved = state.roomId !== id;
-  $('#empty').hidden = true; $('#room').hidden = false; $('#shell').classList.add('in-room');
+  state.today = false; $('#today').hidden = $('#empty').hidden = true; $('#room').hidden = false; $('#shell').classList.add('in-room');
   if (moved || hl) {
     stash();
     if (moved) { state.roomId = id; state.msgs = []; state.msgsState = 'loading'; }
     state.filter = 'all'; state.q = ''; state.sel = null; cancelEdit();
     $('#rsearch').value = ''; $('#rSearchWrap').hidden = true;
   }
-  if (moved) setHere(here.dup && here.room ? { room: id, dup: true } : { room: id }, here.room || here.dup ? 'replaceState' : 'pushState');
+  if (moved && fromToday) setHere({ room: id, today: true }, here.dup ? 'replaceState' : 'pushState');
+  else if (moved) switchTo({ room: id, today: here.room && here.today });
   setHeader(); renderFilters(); renderRooms(); renderMsgs(true);
   if (await loadMsgs(!hl)) resumeEdit(id);
   const el = hl && $(`.msg[data-id="${hl}"]`);
   if (el) { pin = hl; settle(); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 2500); }
 }
 function closeRoom() {
-  stash(); state.roomId = null; state.msgs = []; cancelEdit();
-  $('#room').hidden = true; $('#empty').hidden = false; $('#shell').classList.remove('in-room'); renderRooms();
+  stash(); state.roomId = null; state.today = false; state.msgs = []; cancelEdit();
+  $('#today').hidden = $('#room').hidden = true; $('#empty').hidden = false; $('#shell').classList.remove('in-room'); renderRooms();
 }
 // The open room no longer exists.
 function leaveRoom() { closeRoom(); if (here.room) history.back(); }
@@ -580,10 +602,12 @@ async function msgClick(e) {
 }
 async function patch(m, p) {
   const old = Object.fromEntries(Object.keys(p).map(k => [k, m[k]]));
-  Object.assign(m, p); renderMsgs();
+  Object.assign(m, p); renderMsgs(); renderToday();
+  patching++;
   const { data, error } = await sb.from('messages').update(p).eq('id', m.id).select('id');
+  patching--; loadTasks.from = (loadTasks.seq || 0) + 1; loadTasks();
   if (!error && data.length) { if ('content' in p) busy(() => refreshPreview(m.room_id)); return true; }
-  Object.assign(m, old); renderMsgs();
+  Object.assign(m, old); renderMsgs(); renderToday();
   toast(error ? error.message : 'Could not save. That message may have been deleted.'); loadMsgs();
   return false;
 }
@@ -714,6 +738,66 @@ async function upload(file, caption, roomId = state.roomId) {
   toast('Uploaded'); return true;
 }
 
+/* ---------- TODAY (open tasks from every room) ---------- */
+const TODAY_ICON = `<div class="avatar" style="background:${COLORS[3]}">☀️</div>`;
+let patching = 0; // changes to messages that are being saved now
+// state.tasks holds every open task, plus those ticked since Today was opened, so a wrong tap is easy to undo.
+async function loadTasks() {
+  const user = state.user, seq = loadTasks.seq = (loadTasks.seq || 0) + 1; if (!user) return;
+  let { data, error } = await fetchAll(() => sb.from('messages').select('id,room_id,type,content,file_name,pinned,task_done,created_at')
+    .eq('is_task', true).eq('task_done', false).order('created_at', { ascending: true }).order('id', { ascending: true }));
+  if (!error && !data.length && !await loggedIn()) error = { message: 'Failed to fetch' };
+  // Leave out a list that may be out of date: a newer one is on screen, or a change was saved meanwhile, which loads the list again.
+  if (state.user !== user || patching || seq < (loadTasks.from || 0)) return;
+  if (error) { state.tasksState = 'failed'; renderToday(); return retryLater(); }
+  loadTasks.from = seq; state.tasksState = 'ready';
+  const got = new Set(data.map(t => t.id));
+  state.tasks = data.concat(state.tasks.filter(t => t.task_done && !got.has(t.id))).filter(t => !gone.has(t.id));
+  renderToday();
+}
+function tasksLine() {
+  const n = state.tasks.filter(t => !t.task_done).length;
+  return n ? `${n} open task${n > 1 ? 's' : ''}` : { loading: 'Loading…', failed: 'Could not load your tasks', ready: 'No open tasks' }[state.tasksState];
+}
+const todayRow = () => `<button class="room ${state.today ? 'active' : ''}" data-today>${TODAY_ICON}
+    <div class="grow"><div class="rt"><b>Today</b></div><div class="prev">${tasksLine()}</div></div></button>`;
+function openToday() {
+  if (here.room && here.today) return history.back(); // this room was opened from Today, so Today is one step back
+  if (!state.today) {
+    closeRoom(); state.today = true; state.tasks = state.tasks.filter(t => !t.task_done);
+    $('#empty').hidden = true; $('#today').hidden = false; $('#shell').classList.add('in-room');
+    switchTo({ today: true }); renderRooms();
+  }
+  renderToday(); loadTasks();
+}
+function taskHtml(t) {
+  const text = t.type === 'image' ? '🖼 ' + (t.content || t.file_name) : t.type === 'file' ? '📎 ' + t.file_name + (t.content ? '\n' + t.content : '') : t.content;
+  return `<div class="task ${t.task_done ? 'done' : ''}" data-id="${t.id}"><label><input type="checkbox" class="chk" aria-label="Done" ${t.task_done ? 'checked' : ''}></label>
+    <button title="Open in its room"><div class="txt">${esc(text)}</div><div class="muted">${t.pinned ? '📌 ' : ''}${fmtD(t.created_at)}</div></button></div>`;
+}
+function renderToday() {
+  const box = $('#tasks'), line = $('#roomList [data-today] .prev'); if (!box) return;
+  if (line) line.textContent = tasksLine();
+  if (!state.today) return;
+  $('#tInfo').textContent = `${new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })} · ${tasksLine()}`;
+  // Rooms are in the same order as in the list. Inside a room, pinned tasks come first, then the oldest.
+  const html = sortedRooms().map(r => {
+    const list = state.tasks.filter(t => t.room_id === r.id).sort((a, b) => (b.pinned - a.pinned) || (new Date(a.created_at) - new Date(b.created_at)));
+    return list.length ? `<div class="sec">${esc(r.icon)} ${esc(r.name)}</div>${list.map(taskHtml).join('')}` : '';
+  }).join('') || `<div class="empty">${{ loading: 'Loading…', failed: 'Could not load your tasks.<br>They are safe and will show here when you are online.',
+    ready: 'No open tasks.<br>To add one, tap a message in any room and choose <b>Make task</b>.' }[state.tasks.length ? 'loading' : state.tasksState]}</div>`;
+  if (html === box.shown) return;
+  const focused = box.contains(document.activeElement) && taskAt(document.activeElement)?.id, tag = document.activeElement.tagName;
+  box.innerHTML = box.shown = html;
+  if (focused) $(`.task[data-id="${focused}"] ${tag}`, box)?.focus();
+}
+const taskAt = el => state.tasks.find(t => t.id === el.closest('.task')?.dataset.id);
+async function tickTask(box) {
+  const t = taskAt(box); if (!t) return;
+  if (t.saving) { box.checked = t.task_done; return; } // the last tap on it is still being saved
+  t.saving = true; await patch(t, { task_done: box.checked }); t.saving = false;
+}
+
 /* ---------- QUICK INBOX (write first, choose a room later) ---------- */
 // The inbox is an ordinary room, made when it is first needed. Its id is worked out from the user's id,
 // so every device finds the same one, and an older version of the app simply shows it as a room.
@@ -815,6 +899,7 @@ function messageChanged(p) {
     if (state.results.some(m => m.id === id)) globalSearch(state.gq);
   } else if (!p.new?.room_id || p.new.room_id === state.roomId || state.msgs.some(m => m.id === id)) loadMsgs(); // or it was moved out of the open room
   if (state.rooms.some(r => r.newest === id)) loadRooms(); // its preview may have changed
+  else if (p.new?.is_task || state.tasks.some(t => t.id === id)) loadTasks();
 }
 function unsubscribe() { if (state.ch) { sb.removeChannel(state.ch); state.ch = null; } }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && state.user) { loadRooms(); loadMsgs(); } });
@@ -941,11 +1026,13 @@ function leaving() {
 }
 window.addEventListener('pagehide', leaving);
 document.addEventListener('visibilitychange', () => { if (document.hidden) leaving(); });
-// After an update or a refresh, go back to the room that was open. Its text is already in drafts and edits.
+// After an update or a refresh, go back to the room that was open, or to Today. A room's text is already in drafts and edits.
 async function reopenRoom() {
   if (!state.rooms.length) return;
   kept = null;
-  if (here.room) { if (roomOf(here.room)) await openRoom(here.room); else setHere({}); }
+  if (here.room && roomOf(here.room)) await openRoom(here.room);
+  else if (here.today) openToday();
+  else if (here.room) setHere({});
 }
 document.addEventListener('visibilitychange', checkForUpdate);
 setInterval(checkForUpdate, 5 * 60e3);
@@ -961,7 +1048,7 @@ async function start(user) {
   subscribe(); await loadRooms();
 }
 function stop() {
-  stash(); unsubscribe(); setHere({}); kept = null; Object.assign(state, { user: null, inbox: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
+  stash(); unsubscribe(); setHere({}); kept = null; Object.assign(state, { user: null, inbox: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null, today: false, tasks: [], tasksState: 'loading' });
   showAuth();
 }
 sb.auth.onAuthStateChange((ev, s) => {
