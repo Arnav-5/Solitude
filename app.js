@@ -31,6 +31,10 @@ async function fetchAll(query) {
   }
 }
 
+// Count work that a reload would cut off, such as a send or an upload. The update button waits for it.
+let working = 0;
+async function busy(job) { working++; try { return await job(); } finally { working--; } }
+
 function toast(t) {
   let el = $('#toast'); if (!el) { el = document.createElement('div'); el.id = 'toast'; document.body.append(el); }
   el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2500);
@@ -106,7 +110,7 @@ function showAuth(mode = 'login') {
     <button type="button" class="btn ghost block install-btn" hidden>⬇ Install app</button></form></div>`;
   $('#swm').onclick = e => { e.preventDefault(); showAuth(login ? 'register' : 'login'); };
   syncInstall();
-  $('#af').onsubmit = async e => {
+  $('#af').onsubmit = e => busy(async () => {
     e.preventDefault();
     const u = $('#u').value.trim(), p = $('#p').value, err = $('#err'), btn = $('#af .btn');
     err.textContent = '';
@@ -118,7 +122,7 @@ function showAuth(mode = 'login') {
     btn.disabled = false;
     if (error) err.textContent = /registered|already/i.test(error.message) ? 'That username is taken.'
       : /invalid login/i.test(error.message) ? 'Wrong username or password.' : error.message;
-  };
+  });
 }
 
 /* ---------- APP SHELL ---------- */
@@ -160,13 +164,13 @@ function bind() {
   $('#rsearch').oninput = e => { state.q = e.target.value.trim(); renderMsgs(); };
   $('#rMenu').onclick = roomMenu;
   $('#filters').onclick = e => { const b = e.target.closest('[data-f]'); if (!b) return; state.filter = b.dataset.f; state.sel = null; renderFilters(); renderMsgs(true); };
-  $('#composer').onsubmit = e => { e.preventDefault(); send(); };
+  $('#composer').onsubmit = e => { e.preventDefault(); busy(send); };
   const ta = $('#text');
   ta.oninput = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; };
-  ta.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(min-width:800px)').matches) { e.preventDefault(); send(); } };
-  $('#file').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) upload(f); };
+  ta.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(min-width:800px)').matches) { e.preventDefault(); busy(send); } };
+  $('#file').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) busy(() => upload(f)); };
   $('#cancelEdit').onclick = cancelEdit;
-  $('#msgs').onclick = msgClick;
+  $('#msgs').onclick = e => busy(() => msgClick(e));
 }
 
 /* ---------- ROOMS ---------- */
@@ -212,7 +216,7 @@ function roomForm(room) {
   $('#pColor', m).onclick = e => { if (e.target.dataset.v) { color = e.target.dataset.v; mark(); } };
   $('#pIcon', m).onclick = e => { if (e.target.dataset.v) { icon = e.target.dataset.v; mark(); } };
   $('#fCancel', m).onclick = () => m.remove();
-  $('#fSave', m).onclick = async () => {
+  $('#fSave', m).onclick = () => busy(async () => {
     const name = $('#fName', m).value.trim(); if (!name) return toast('Enter a room name');
     if (room) {
       const { error } = await sb.from('rooms').update({ name, color, icon }).eq('id', room.id);
@@ -223,7 +227,7 @@ function roomForm(room) {
       if (error) return toast(error.message);
       m.remove(); await loadRooms(); openRoom(data.id);
     }
-  };
+  });
 }
 function roomMenu() {
   const r = roomOf(); if (!r) return;
@@ -232,8 +236,8 @@ function roomMenu() {
     <button class="btn ghost block" id="m2">${r.pinned ? '📌 Unpin room' : '📌 Pin room'}</button>
     <button class="btn danger block" id="m3">🗑 Delete room</button>`);
   $('#m1', m).onclick = () => { m.remove(); roomForm(r); };
-  $('#m2', m).onclick = async () => { m.remove(); await sb.from('rooms').update({ pinned: !r.pinned }).eq('id', r.id); loadRooms(); };
-  $('#m3', m).onclick = async () => {
+  $('#m2', m).onclick = () => busy(async () => { m.remove(); await sb.from('rooms').update({ pinned: !r.pinned }).eq('id', r.id); loadRooms(); });
+  $('#m3', m).onclick = () => busy(async () => {
     if (!confirm(`Delete "${r.name}" and everything in it?`)) return;
     m.remove();
     const { data, error: e1 } = await fetchAll(() => sb.from('messages').select('id,file_path').eq('room_id', r.id).not('file_path', 'is', null).order('id'));
@@ -245,7 +249,7 @@ function roomMenu() {
     loadRooms();
     // Files go last, once the room is confirmed deleted. If anything above fails, nothing is lost.
     for (let i = 0; i < data.length; i += PAGE) await sb.storage.from('attachments').remove(data.slice(i, i + PAGE).map(x => x.file_path));
-  };
+  });
 }
 async function openRoom(id, hl) {
   const moved = state.roomId !== id;
@@ -356,8 +360,8 @@ async function act(a, m) {
     state.sel = null; renderMsgs(); toast('Copied');
   } else if (a === 'edit') {
     state.sel = null; renderMsgs(); startEdit(m, m.content); $('#text').focus();
-  } else if (a === 'pin') { state.sel = null; patch(m, { pinned: !m.pinned }); }
-  else if (a === 'task') { state.sel = null; patch(m, { is_task: !m.is_task, task_done: false }); }
+  } else if (a === 'pin') { state.sel = null; await patch(m, { pinned: !m.pinned }); }
+  else if (a === 'task') { state.sel = null; await patch(m, { is_task: !m.is_task, task_done: false }); }
   else if (a === 'del') {
     if (!confirm('Delete this message?')) return;
     state.msgs = state.msgs.filter(x => x.id !== m.id); state.sel = null; renderMsgs();
@@ -370,7 +374,7 @@ async function act(a, m) {
     }
     if (!data.length) loadMsgs(); // nothing was deleted here, so leave the file alone
     if (state.editing === m.id) keepEditText();
-    if (m.file_path && data.length) sb.storage.from('attachments').remove([m.file_path]);
+    if (m.file_path && data.length) await sb.storage.from('attachments').remove([m.file_path]);
   }
 }
 
@@ -456,10 +460,11 @@ async function upload(file, caption, roomId = state.roomId) {
     file_path: path, file_name: file.name, file_type: file.type, file_size: file.size
   });
   if (e2) {
+    failed();
     // Clean up only when a database rule refused the message (codes 23xxx and 42xxx).
     // After a dropped connection the message may have been saved, so its file must stay.
-    if (/^(23|42)/.test(e2.code)) sb.storage.from('attachments').remove([path]);
-    return failed();
+    if (/^(23|42)/.test(e2.code)) await sb.storage.from('attachments').remove([path]);
+    return false;
   }
   toast('Uploaded'); return true;
 }
@@ -525,21 +530,86 @@ async function handleShare() {
     <button class="btn ghost block" id="shNew">＋ New room</button>
     <button class="btn ghost block" id="shCancel">Cancel</button>`);
   m.onclick = e => {
-    const b = e.target.closest('[data-room]'); if (b) { m.remove(); save(b.dataset.room); }
+    const b = e.target.closest('[data-room]'); if (b) { m.remove(); busy(() => save(b.dataset.room)); }
     else if (e.target === m || e.target.id === 'shCancel') m.remove();
   };
-  $('#shNew', m).onclick = async () => {
+  $('#shNew', m).onclick = () => busy(async () => {
     const name = (prompt('Room name?') || '').trim(); if (!name) return;
     const { data, error } = await sb.from('rooms').insert({ name, color: COLORS[0], icon: ICONS[0] }).select().single();
     if (error) return toast(error.message);
-    m.remove(); await loadRooms(); save(data.id);
-  };
+    m.remove(); await loadRooms(); await save(data.id);
+  });
 }
+
+/* ---------- UPDATE BUTTON (shows when a newer version of the app has been released) ---------- */
+// A new version is found by comparing the released files with the ones this page is running,
+// so a release needs no version number.
+const APP_FILES = [location.href.split('#')[0], 'config.js', 'style.css', 'app.js'];
+let running = null, checkAfter = 0;
+async function appFiles(cache) {
+  const texts = await Promise.all(APP_FILES.map(async f => {
+    const r = await fetch(f, { cache }); if (!r.ok) throw new Error(`${f}: ${r.status}`);
+    return r.text();
+  }));
+  return texts.join('\n');
+}
+async function checkForUpdate() {
+  try {
+    running = running ?? await appFiles('force-cache'); // the copies this page was loaded from
+    if (document.hidden || $('#update') || Date.now() < checkAfter) return;
+    checkAfter = Date.now() + 60e3;
+    if (await appFiles('no-cache') !== running) showUpdate();
+  } catch { } // offline, so the next check tries again
+}
+function showUpdate() {
+  const el = document.createElement('div'); el.id = 'update';
+  el.innerHTML = `<span class="grow" role="status">A new version of Solitude is ready.</span><button class="btn" id="upNow">Update</button><button class="ic" id="upLater" title="Later">✕</button>`;
+  document.body.prepend(el); document.body.classList.add('has-update');
+  $('#upNow').onclick = updateApp;
+  $('#upLater').onclick = () => { el.remove(); document.body.classList.remove('has-update'); checkAfter = Date.now() + 6 * 3600e3; };
+}
+async function updateApp() {
+  if ($('.modal')) return; // another pop-up may hold shared files or a half-filled form
+  // The pop-up covers the app, so nothing new can be started while this waits.
+  const m = modal(`<h3>Updating Solitude</h3><p class="muted" id="upMsg">Getting the new version…</p>
+    <button class="btn ghost block" id="upStop">Cancel</button>`);
+  m.onclick = e => { if (e.target.id === 'upStop') m.remove(); }; // a double tap on Update must not cancel it
+  document.activeElement.blur(); if ($('#toast')) $('#toast').hidden = true;
+  const stopped = t => { if (m.isConnected) { m.remove(); toast(t); } };
+  try {
+    await fetch('app.js', { method: 'HEAD', cache: 'no-store' }); // sw.js answers GET from its cache when offline, but not HEAD
+    await appFiles('reload'); // replace the browser's old copies, or the reload could use them
+  } catch { return stopped('Could not get the update. Check your connection and try again.'); }
+  if (working) $('#upMsg', m).textContent = 'Waiting for your last change to finish saving…';
+  while (working && m.isConnected) await new Promise(r => setTimeout(r, 200));
+  if (!m.isConnected) return;
+  if (!keepText()) return stopped('Send or copy your unsent text first, then update.');
+  location.reload();
+}
+// Unsent text is carried over the reload in sessionStorage, which only this tab can read.
+const KEPT = 'solitude-kept';
+let kept = null; try { kept = JSON.parse(sessionStorage.getItem(KEPT)); } catch { }
+Object.assign(drafts, kept?.drafts); Object.assign(edits, kept?.edits);
+// Returns false if there is unsent text and it could not be saved.
+function keepText() {
+  stash();
+  try { sessionStorage.setItem(KEPT, JSON.stringify({ room: state.roomId || kept?.room, drafts, edits })); return true; }
+  catch { return !Object.keys(edits).length && !Object.values(drafts).some(t => t.trim()); }
+}
+// After an update, go back to the room that was open. Its text is already in drafts and edits.
+async function resumeAfterUpdate() {
+  if (!kept || !state.rooms.length) return; // if the rooms did not load, the saved copy stays
+  const { room } = kept; kept = null; sessionStorage.removeItem(KEPT);
+  if (roomOf(room)) await openRoom(room);
+}
+document.addEventListener('visibilitychange', checkForUpdate);
+setInterval(checkForUpdate, 15 * 60e3);
+checkForUpdate();
 
 /* ---------- BOOT ---------- */
 async function start(user) {
-  state.user = user; showApp(); await loadRooms(); subscribe();
-  if (new URLSearchParams(location.search).has('share')) handleShare();
+  state.user = user; showApp(); await loadRooms(); subscribe(); await resumeAfterUpdate();
+  if (new URLSearchParams(location.search).has('share')) busy(handleShare);
 }
 function stop() {
   stash(); unsubscribe(); Object.assign(state, { user: null, rooms: [], roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });

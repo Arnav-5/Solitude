@@ -83,6 +83,15 @@ img.att{display:block;max-width:100%;max-height:260px;min-height:60px;border-rad
 .sheet .btn.block{text-align:left}
 #toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:#222;color:#fff;padding:8px 16px;border-radius:99px;font-size:14px;z-index:20}
 
+/* update button: a strip above the app, so it never covers anything */
+#update{display:flex;align-items:center;gap:8px;padding:6px 12px;padding-top:max(6px,env(safe-area-inset-top));background:var(--accent);color:#fff;font-size:14px}
+#update .btn{background:#fff;color:#4834b8;padding:8px 16px}
+#update .ic:hover{background:#fff3}
+.has-update{display:flex;flex-direction:column;height:100dvh}
+.has-update #app{flex:1;min-height:0;overflow:auto}
+.has-update .shell{height:100%}.has-update .authwrap{min-height:100%}
+.has-update .bar{padding-top:8px}
+
 /* hide install buttons once the app is installed / running standalone */
 @media (display-mode: standalone){.install-btn{display:none!important}}
 body.installed .install-btn{display:none!important}
