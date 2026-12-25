@@ -44,7 +44,13 @@ const fmtT = d => new Date(d).toLocaleTimeString([], { hour: 'numeric', minute: 
 const fmtD = d => new Date(d).toDateString() === new Date().toDateString() ? fmtT(d) : new Date(d).toLocaleDateString([], { day: 'numeric', month: 'short' });
 const fmtFull = d => new Date(d).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 const fmtSize = n => n == null ? '' : n === 1 ? '1 byte' : n < 1024 ? n + ' bytes' : n < 1023.5 * 1024 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
-const COLORS = ['#6c5ce7', '#e17055', '#00b894', '#0984e3', '#e84393', '#fdcb6e', '#636e72', '#d63031'];
+// Eight to a row: purple, blue, green, yellow, orange, red, pink, grey. The first is for rooms made without choosing one.
+const COLORS = [
+  '#6c5ce7', '#0984e3', '#00b894', '#fdcb6e', '#e17055', '#d63031', '#e84393', '#636e72',
+  '#a55eea', '#00cec9', '#7bc043', '#f9ca24', '#f0932b', '#ff6b6b', '#fd79a8', '#a4b0be',
+  '#4834d4', '#1e3799', '#1e7e45', '#b8860b', '#a0522d', '#8e1b2e', '#8e2a6b', '#2d3436',
+  '#c8bfff', '#a9d6ff', '#a8e6cf', '#fff0a8', '#ffd3b0', '#ffb3b3', '#ffc4dd'
+];
 const ICONS = ['💬', '📝', '💡', '🔗', '📚', '💼', '🏠', '🎯', '🛒', '✈️', '🎵', '💰', '❤️', '🔬', '🎨', '⭐'];
 const app = $('#app');
 const state = { user: null, inbox: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgsState: 'loading', msgs: [], filter: 'all', q: '', gq: '', results: [], sel: null, editing: null, ch: null, today: false, tasks: [], tasksState: 'loading' };
@@ -367,17 +373,77 @@ function renderRooms() {
     : state.roomsFailed ? '<div class="empty">Could not load your rooms.<br>They are safe and will show here when you are online.</div>'
     : '<div class="empty">No rooms yet.<br>Tap ＋ to create one, or write a quick thought below.</div>';
 }
+// Every icon with the words that find it in the search. Icons added to phones after 2019 are left out, because older ones show an empty box.
+const ICON_SETS = [
+  ['💼', 'Work & study', '💬 chat message talk|📝 homework exam note memo write|📚 books library reading|💼 briefcase job office|💡 idea light bulb|📖 open book read|📓 notebook|📔 journal diary|📒 ledger notes|📕 red book|📗 green book|📘 blue book|📙 orange book|✏️ pencil write draw|🖊️ pen|🖋️ fountain pen|✒️ nib ink|🖍️ crayon|📄 page document|📃 page scroll|📜 scroll history|📑 tabs bookmarks|🔖 bookmark|📰 news newspaper|🗞️ newspaper|📋 clipboard list|📁 folder|📂 open folder|🗂️ dividers files|🗃️ card box archive|🗄️ file cabinet|📥 inbox|📤 outbox|📦 box package parcel|📌 pin pushpin|📍 place pin location|📎 paperclip attach|🖇️ paperclips|📏 ruler|📐 maths triangle ruler geometry|✂️ scissors cut|📅 calendar date|🗓️ calendar plan|⏰ alarm clock|⏳ hourglass time wait|⌛ hourglass done|⏱️ stopwatch|🕰️ clock|⌚ watch|📈 growth chart up|📉 chart down|📊 bar chart stats|💰 money bag savings|💵 cash dollar money|💸 spending money|💳 card bank payment|🧾 receipt bill|🏦 bank|🧮 abacus maths count|💻 laptop computer code|🖥️ desktop computer|⌨️ keyboard|🖱️ mouse|🖨️ printer|💾 save disk|💿 disc cd|📱 phone mobile|☎️ telephone call|📞 call receiver|📧 email mail|✉️ envelope letter mail|💌 love letter|📬 mailbox post|📮 postbox|🌐 web internet globe|🔗 link chain|📡 satellite signal|🔋 battery|🔌 plug electric|⚙️ gear settings|🔧 wrench repair|🔨 hammer build|🛠️ tools|🔩 bolt screw|🧰 toolbox|🧲 magnet|⚖️ law balance scales|🏫 school|🎓 graduation college degree|🎒 school bag backpack|⚛️ atom physics science|🔤 letters language abc|🔢 numbers maths|🔬 microscope science|🔭 telescope astronomy|🧪 test tube chemistry|⚗️ alchemy chemistry|🧬 dna biology|🧫 petri dish biology|🔎 search find|🤝 handshake deal meeting|📣 megaphone announce|📢 loudspeaker announce|🏆 trophy win|🥇 gold medal first|🎖️ medal award'],
+  ['🏠', 'Home & shopping', '🏠 house home|🏡 garden house home|🛋️ sofa living room|🛏️ bed bedroom sleep|🚪 door|🪑 chair|🚿 shower bath|🛁 bathtub|🚽 toilet|🧹 broom cleaning|🧺 laundry basket|🧻 paper roll|🧼 soap clean|🧽 sponge|🪒 razor|🧴 lotion shampoo|🗑️ bin trash|🔑 password key|🗝️ old key|🔒 lock private|🔓 unlock open|🔐 password secure secret|🛡️ shield safe|🔦 torch flashlight|🕯️ candle|🖼️ picture frame photo|🧸 teddy toy|🧷 safety pin|🧵 thread sewing|🧶 yarn knitting|🛒 shopping cart groceries|🛍️ shopping bags|🏪 shop store|🏷️ tag price label|🎁 gift present|👕 tshirt clothes|👔 shirt tie clothes|👖 jeans trousers|👗 dress|🥻 sari clothes|👚 blouse clothes|🧥 coat jacket|🧣 scarf|🧤 gloves|🧦 socks|👟 shoes sneakers|👠 heels shoes|🥿 flat shoes|🥾 trek boots hiking|👡 sandals slippers|👜 handbag purse|👛 purse|👝 pouch|💍 anniversary ring jewellery wedding|💎 diamond gem|📿 beads|💄 lipstick makeup|💅 nails polish|💈 barber haircut|👓 glasses|🕶️ sunglasses|👑 crown king queen|🎩 top hat|🧢 cap hat|👒 hat|🌂 umbrella|☂️ umbrella rain'],
+  ['🍕', 'Food & drink', '🍕 pizza|🍔 burger|🍟 fries|🌭 hot dog|🥪 sandwich|🌮 taco|🌯 wrap burrito|🥙 falafel wrap|🧆 falafel|🥗 salad healthy|🍲 stew curry pot|🍛 curry rice|🍚 rice|🍜 noodles ramen|🍝 pasta spaghetti|🥘 pan paella|🍣 sushi|🍱 lunch box tiffin|🥟 dumpling momo samosa|🍤 prawn shrimp|🍳 recipe cooking egg breakfast|🥚 egg|🥞 pancakes|🧇 waffle|🥓 bacon|🍗 chicken leg|🥩 meat steak|🍞 bread|🥐 croissant|🥖 baguette bread|🥨 pretzel|🥯 bagel|🧀 cheese|🧈 butter|🧂 salt|🥫 can tin|🍿 popcorn movie|🍎 apple fruit|🍐 pear fruit|🍊 orange fruit|🍋 lemon fruit|🍌 banana fruit|🍉 watermelon fruit|🍇 grapes fruit|🍓 strawberry fruit|🍒 cherry fruit|🍑 peach fruit|🥭 mango fruit|🍍 pineapple fruit|🥥 coconut|🥝 kiwi fruit|🍅 vegetable tomato|🥑 avocado|🍆 vegetable aubergine brinjal eggplant|🥔 vegetable potato|🥕 carrot vegetable|🌽 vegetable corn|🌶️ chilli spicy|🥒 vegetable cucumber|🥦 broccoli vegetable|🥬 vegetable greens spinach leafy|🧄 vegetable garlic|🧅 vegetable onion|🥜 peanuts nuts|🍄 vegetable mushroom|🍦 ice cream|🍨 ice cream bowl|🍧 shaved ice gola|🍩 donut|🍪 cookie biscuit|🎂 birthday cake|🍰 cake slice|🧁 cupcake muffin|🥧 pie|🍫 chocolate|🍬 sweet candy|🍭 lollipop|🍮 pudding custard|🍯 honey|☕ coffee tea chai|🍵 green tea|🧃 juice box|🥤 soft drink soda|🥛 milk|🍼 baby bottle|🧉 mate drink|🧊 ice|🍷 wine|🍺 beer|🥂 cheers toast|🍸 cocktail|🍹 tropical drink|🍽️ plate restaurant dinner|🍴 fork knife|🥄 spoon|🥢 chopsticks|🥣 bowl cereal|🔪 knife'],
+  ['✈️', 'Travel & places', '✈️ plane flight travel|🛫 take off flight|🛬 landing flight|🧳 luggage suitcase trip|🛂 passport|🎫 ticket|🗺️ map|🧭 compass|🚗 car drive|🚕 taxi cab|🚙 jeep car|🚌 bus|🚎 trolleybus|🏎️ racing car|🚓 police car|🚑 ambulance|🚒 fire engine|🚚 truck delivery|🚜 tractor farm|🛺 auto rickshaw|🏍️ bike motorbike motorcycle|🛵 scooter|🚲 bike bicycle cycle|🛴 kick scooter|🛹 skateboard|🚂 train engine|🚆 train|🚇 metro subway|🚄 fast train|🚁 helicopter|🚀 rocket launch space|🛸 ufo space|🛰️ satellite space|⛵ sailing boat|🚤 speedboat|🚢 ship cruise|⚓ anchor|⛽ petrol fuel|🚦 traffic light|🚧 construction|🏖️ beach holiday|🏝️ island|🏜️ desert|🏕️ camping|⛺ tent camping|⛰️ trek hiking mountain|🏔️ snowy mountain|🗻 mount fuji|🌋 volcano|🏞️ park nature|🏙️ city|🌆 city sunset|🌃 night city|🌉 bridge|🌅 sunrise|🌄 sunrise mountains|🏢 office building|🏥 hospital|🏨 hotel|🏭 factory|🏛️ museum government|🏰 castle|🏯 japanese castle|🏟️ stadium|🗼 tower|🗽 statue liberty|⛲ fountain|🎡 ferris wheel fair|🎢 roller coaster|🎠 carousel|🎪 circus tent'],
+  ['🌿', 'Nature & animals', '🌿 herb leaf|🌱 plant seedling grow|🌲 pine tree|🌳 tree|🌴 palm tree|🌵 cactus|🍀 clover luck|🍃 leaves wind|🍂 autumn leaves|🍁 maple leaf|🌾 wheat farm|🌸 blossom flower|🌹 rose flower|🌺 hibiscus flower|🌻 sunflower|🌼 daisy flower|🌷 tulip flower|💐 bouquet flowers|☀️ sun sunny|🌤️ sun cloud|⛅ cloudy|☁️ cloud|🌧️ rain|⛈️ storm|❄️ snow snowflake winter|☃️ snowman winter|🌈 rainbow|🌊 wave sea ocean|💧 water drop|🔥 fire hot streak|⚡ lightning energy|🌙 moon night|🌕 full moon|🌍 earth world|🌏 earth asia world|🪐 planet saturn|☄️ comet|🌌 galaxy milky way|🐶 dog puppy pet|🐱 cat kitten pet|🐭 mouse|🐹 hamster|🐰 rabbit bunny|🦊 fox|🐻 bear|🐼 panda|🐨 koala|🐯 tiger|🦁 lion|🐮 cow|🐷 pig|🐸 frog|🐵 monkey|🙈 shy monkey|🐘 elephant|🦒 giraffe|🦓 zebra|🐪 camel|🐎 horse|🦄 unicorn|🐑 sheep|🐐 goat|🦌 deer|🐺 wolf|🦘 kangaroo|🦥 sloth|🦦 otter|🦔 hedgehog|🐿️ squirrel|🦇 bat|🐔 chicken hen|🐣 chick hatching|🐥 chick|🐦 bird|🐧 penguin|🕊️ dove peace|🦅 eagle|🦆 duck|🦢 swan|🦉 owl|🦚 peacock|🦜 parrot|🦩 flamingo|🐢 turtle|🐍 snake|🦎 lizard|🐊 crocodile|🐉 dragon|🦕 dinosaur|🐳 whale|🐬 dolphin|🐟 fish|🐠 tropical fish|🦈 shark|🐙 octopus|🦀 crab|🐚 shell|🦋 butterfly|🐝 bee honey|🐞 ladybird ladybug|🐜 ant|🕷️ spider|🐌 snail|🐾 paws pet'],
+  ['⚽', 'Hobbies & sport', '🎵 music note song|🎶 music notes song|🎧 headphones music|🎤 music microphone singing|🎸 music guitar|🎹 music piano keyboard|🥁 music drums|🎻 music violin|🎷 music saxophone|🎺 music trumpet|🪕 music banjo|📻 music radio|📺 tv television|🎬 film movie video|🎥 movie camera video|🎞️ film frames|📷 camera photo|📸 camera flash photo|🎨 art paint|🖌️ paintbrush art|🎭 theatre drama|🎮 video game gaming|🕹️ joystick game|🎲 dice board game|♟️ chess|🧩 puzzle|🃏 joker cards|🎳 bowling|🎯 target goal darts|🪁 kite|🪀 yoyo|🎣 fishing|⚽ football soccer|🏏 cricket|🏀 basketball|🏐 volleyball|🎾 tennis|🏸 badminton|🏓 table tennis ping pong|🏈 american football|⚾ baseball|🏑 hockey|🏒 ice hockey|🥊 boxing|🥋 martial arts karate judo|⛳ golf|🏹 archery bow|🏋️ weights gym lifting|🏃 running run|🚶 walking walk|🚴 cycling|🏊 swimming|🏄 surfing|🧗 climbing|🤸 gymnastics|🧘 yoga meditation|💪 strong muscle fitness gym|⛷️ skiing|🏂 snowboard|⛸️ ice skating|🥅 goal net|🏁 finish race|💃 dance|🕺 dance|🪂 parachute|🤿 diving'],
+  ['🎉', 'Celebrations & faith', '🎉 party celebrate|🎊 confetti party|🎈 balloon party|🪔 festival diya lamp diwali|🎆 fireworks|🎇 sparkler fireworks|🧨 firecracker|🎀 ribbon bow|🎄 christmas tree|🎅 santa christmas|🎃 halloween pumpkin|🧧 red envelope|🎏 streamers|🏮 lantern|🎐 wind chime|🛕 temple hindu|🕌 mosque|⛪ church|🕍 synagogue|⛩️ shrine|🕉️ om hindu|☪️ islam crescent|✝️ cross christian|☸️ dharma buddhist wheel|✡️ star david jewish|☯️ yin yang|🙏 prayer pray thanks namaste|👰 bride wedding|🤵 groom wedding|💒 wedding'],
+  ['😊', 'People & feelings', '😊 happy smile|😀 grin happy|😂 laugh funny|🙂 smile|😉 wink|😍 love eyes|🥰 love|😘 kiss|😎 cool|🤓 nerd study|🤔 thinking|😌 calm relaxed|😴 sleep tired|🥳 party birthday|🤩 star excited|😇 angel|🤗 hug|😢 sad cry|😭 crying|😔 sad|😤 frustrated|😡 angry|😱 scared shock|🥺 please|🤯 mind blown|🤫 secret quiet|🤒 sick ill|👻 ghost|🤖 robot ai|👽 alien|💩 poop|👶 kids baby child|👦 boy|👧 girl|👨 man|👩 woman|👴 grandfather old|👵 grandmother old|👪 family|👫 couple friends|👭 friends women|👬 friends men|👤 person me|👥 people group team|👋 wave hello|👍 thumbs up good|👎 thumbs down|👏 clap|🙌 hands up|✌️ peace victory|🤞 fingers crossed luck|👌 ok|✊ fist|👊 punch|🤙 call me|✍️ writing hand|👀 eyes look|👁️ eye|👂 ear listen|🧠 brain mind|🦷 tooth dentist|🦴 bone|🩺 doctor stethoscope health|💊 medicine pill health|💉 injection vaccine|🩹 bandage|🌡️ thermometer fever|👣 footprints steps'],
+  ['❤️', 'Symbols', '❤️ red heart love|🧡 orange heart|💛 yellow heart|💚 green heart|💙 blue heart|💜 purple heart|🖤 black heart|🤍 white heart|🤎 brown heart|💔 broken heart|💕 hearts love|💖 sparkling heart|💘 heart arrow|💝 heart gift|⭐ star favourite favorite|🌟 glowing star|✨ sparkles magic|💫 dizzy star|💥 boom bang|💯 hundred full marks|✅ todo done check tick|☑️ checkbox tick|✔️ tick check|❌ cross no wrong|❗ exclamation important|❓ question help|⚠️ warning careful|🚫 forbidden no|⛔ stop no entry|🛑 stop|🔔 bell reminder|🔕 mute silent|🔴 red circle|🟠 orange circle|🟡 yellow circle|🟢 green circle|🔵 blue circle|🟣 purple circle|🟤 brown circle|⚫ black circle|⚪ white circle|🟥 red square|🟧 orange square|🟨 yellow square|🟩 green square|🟦 blue square|🟪 purple square|🔶 orange diamond|🔷 blue diamond|♻️ recycle|♾️ infinity forever|➕ plus add|➡️ arrow right|⬆️ arrow up|🔄 refresh repeat|🔁 repeat loop|▶️ play|🆕 new|🆓 free|🆗 ok|🆘 sos emergency help|ℹ️ info information|💤 sleep zzz|💭 thought dream|🗨️ speech bubble|💢 anger|🎴 cards|🔮 crystal ball future|🧿 evil eye nazar|🏳️ white flag|🚩 red flag|💣 bomb|⚔️ swords battle|🧱 brick wall|⛓️ chains']
+].map(([tab, name, list]) => ({ tab, name, icons: list.split('|').map(x => ({ icon: x.split(' ', 1)[0], words: x.slice(x.indexOf(' ') + 1) })) }));
+// One whole emoji, including flags, skin tones and joined ones such as families.
+const EMOJI = /\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}[\p{Emoji_Modifier}\uFE0F\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}[\p{Emoji_Modifier}\uFE0F]*)*/u;
+function findIcons(q) {
+  const typed = EMOJI.exec(q)?.[0], bare = t => t.replace(/\uFE0F/g, ''), all = ICON_SETS.flatMap(s => s.icons.map(x => ({ ...x, set: s.name })));
+  // Some keyboards leave out the mark (FE0F) that shows a sign such as ❤️ in color, so put it back.
+  if (typed) return [all.find(x => bare(x.icon) === bare(typed)) || { icon: /\p{Emoji_Presentation}|\uFE0F/u.test(typed) ? typed : typed + '\uFE0F', words: 'Your emoji' }];
+  // Every word typed must start one of the icon's words, or be the plural of one.
+  return all.filter(x => q.toLowerCase().split(/\s+/).every(w => `${x.words} ${x.set.toLowerCase()}`.split(' ').some(k => k.startsWith(w) || k + 's' === w)));
+}
 function roomForm(room) {
   let color = room?.color || COLORS[0], icon = room?.icon || ICONS[0];
+  const grid = list => `<div class="pick">${list.map(x => `<button type="button" data-v="${esc(x.icon)}" title="${esc(x.words)}">${esc(x.icon)}</button>`).join('')}</div>`;
+  const sets = [{ tab: '⭐', name: 'Popular', icons: ICONS.map(i => findIcons(i)[0]) }, ...ICON_SETS];
   const m = modal(`<h3>${room ? 'Edit room' : 'New room'}</h3>
-    <input id="fName" maxlength="40" placeholder="Room name" value="${esc(room?.name || '')}">
-    <p class="lbl">Color</p><div class="pick" id="pColor">${COLORS.map(c => `<button type="button" data-v="${c}" style="background:${c}"></button>`).join('')}</div>
-    <p class="lbl">Icon</p><div class="pick" id="pIcon">${ICONS.map(i => `<button type="button" data-v="${i}">${i}</button>`).join('')}</div>
+    <div class="named"><div class="avatar" id="fIcon"></div><input id="fName" maxlength="40" placeholder="Room name" value="${esc(room?.name || '')}"></div>
+    <p class="lbl">Color</p><div class="pick colors" id="pColor">${COLORS.map(c => `<button type="button" data-v="${c}" aria-label="Color ${c}" style="background:${c}"></button>`).join('')}<label title="Any color">＋<input type="color" id="fColor" aria-label="Any color"></label></div>
+    <input id="fFind" type="search" enterkeyhint="search" autocomplete="off" placeholder="Search icons, or type any emoji">
+    <nav class="jump" id="fJump">${sets.map((s, i) => `<button type="button" data-i="${i}" title="${esc(s.name)}">${s.tab}</button>`).join('')}</nav>
+    <div class="icons" id="pIcon"></div>
     <div class="row"><button class="btn ghost" id="fCancel">Cancel</button><button class="btn" id="fSave">Save</button></div>`);
-  const mark = () => { $$('#pColor button', m).forEach(b => b.classList.toggle('on', b.dataset.v === color)); $$('#pIcon button', m).forEach(b => b.classList.toggle('on', b.dataset.v === icon)); };
-  mark(); $('#fName', m).focus();
+  const box = $('#pIcon', m), find = $('#fFind', m), any = $('#fColor', m), sheet = $('.sheet', m);
+  const mark = () => {
+    const own = !COLORS.includes(color);
+    $$('#pColor button', m).forEach(b => b.classList.toggle('on', b.dataset.v === color));
+    any.value = color; any.parentNode.classList.toggle('on', own); any.parentNode.style.background = own ? color : '';
+    $$('button', box).forEach(b => b.classList.toggle('on', b.dataset.v === icon));
+    $('#fIcon', m).textContent = icon; $('#fIcon', m).style.background = color;
+  };
+  const showIcons = () => {
+    const q = find.value.trim(), found = q ? findIcons(q) : [];
+    if (EMOJI.test(q)) icon = found[0].icon; // typing an emoji chooses it
+    box.innerHTML = !q ? sets.map(s => `<div class="sec">${esc(s.name)}</div>${grid(s.icons)}`).join('')
+      : found.length ? grid(found) : '<div class="empty">No icon found. You can also type an emoji from your keyboard.</div>';
+    box.scrollTop = 0; mark();
+  };
+  showIcons(); $('#fName', m).focus();
+  const chosen = $('.on', box); if (chosen) box.scrollTop = chosen.offsetTop - 80; // start at the room's own icon
+  // The keyboard of a phone covers the bottom of the page, so keep the form in the part that can still be seen.
+  const vv = window.visualViewport;
+  const fit = e => {
+    if (!m.isConnected) { vv.removeEventListener('resize', fit); vv.removeEventListener('scroll', fit); return; }
+    if (vv.scale > 1.01) return; // zoomed in by hand
+    m.style.top = vv.offsetTop + 'px'; m.style.height = vv.height + 'px'; sheet.style.maxHeight = vv.height * .9 + 'px';
+    if (e.type === 'resize' && document.activeElement === find) toFind();
+  };
+  if (vv) { vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit); }
+  // And bring the search up, so that what it finds is in view below it.
+  const toFind = () => { sheet.scrollTop += find.getBoundingClientRect().top - sheet.getBoundingClientRect().top - 12; };
+  find.onfocus = () => setTimeout(toFind, 100);
+  find.oninput = showIcons;
+  find.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) find.blur(); }; // puts the keyboard away
+  $('#fJump', m).onclick = e => {
+    const b = e.target.closest('[data-i]'); if (!b) return;
+    if (find.value) { find.value = ''; showIcons(); }
+    const title = $$('.sec', box)[b.dataset.i]; box.scrollTop = title.nextElementSibling.offsetTop - title.offsetHeight;
+  };
   $('#pColor', m).onclick = e => { if (e.target.dataset.v) { color = e.target.dataset.v; mark(); } };
-  $('#pIcon', m).onclick = e => { if (e.target.dataset.v) { icon = e.target.dataset.v; mark(); } };
+  any.oninput = () => { color = any.value; mark(); };
+  box.onclick = e => { if (e.target.dataset.v) { icon = e.target.dataset.v; mark(); } };
   $('#fCancel', m).onclick = () => m.remove();
   $('#fSave', m).onclick = () => once($('#fSave', m), async () => {
     const name = $('#fName', m).value.trim(); if (!name) return toast('Enter a room name');
@@ -739,7 +805,7 @@ async function upload(file, caption, roomId = state.roomId) {
 }
 
 /* ---------- TODAY (open tasks from every room) ---------- */
-const TODAY_ICON = `<div class="avatar" style="background:${COLORS[3]}">☀️</div>`;
+const TODAY_ICON = `<div class="avatar" style="background:#0984e3">☀️</div>`;
 let patching = 0; // changes to messages that are being saved now
 // state.tasks holds every open task, plus those ticked since Today was opened, so a wrong tap is easy to undo.
 async function loadTasks() {
