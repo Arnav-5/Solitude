@@ -16,6 +16,20 @@ const ICONS = ['💬', '📝', '💡', '🔗', '📚', '💼', '🏠', '🎯', '
 const app = $('#app');
 const state = { user: null, rooms: [], roomId: null, msgs: [], filter: 'all', q: '', gq: '', results: [], sel: null, editing: null, ch: null };
 const urls = {};
+const drafts = {}, edits = {}; // unsent text and unfinished edits, kept per room id
+const sentAt = {}; // message id -> number of the latest load when it was sent
+const PAGE = 500;
+
+// The server returns a limited number of rows per request, so read page by page until there are no more.
+async function fetchAll(query) {
+  const rows = new Map();
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await query().range(from, from + PAGE - 1);
+    if (error) return { error };
+    data.forEach(r => rows.set(r.id, r));
+    if (data.length < PAGE) return { data: [...rows.values()] };
+  }
+}
 
 function toast(t) {
   let el = $('#toast'); if (!el) { el = document.createElement('div'); el.id = 'toast'; document.body.append(el); }
@@ -222,29 +236,35 @@ function roomMenu() {
   $('#m3', m).onclick = async () => {
     if (!confirm(`Delete "${r.name}" and everything in it?`)) return;
     m.remove();
-    const { data } = await sb.from('messages').select('file_path').eq('room_id', r.id).not('file_path', 'is', null);
-    if (data?.length) await sb.storage.from('attachments').remove(data.map(x => x.file_path));
-    const { error } = await sb.from('rooms').delete().eq('id', r.id);
+    const { data, error: e1 } = await fetchAll(() => sb.from('messages').select('id,file_path').eq('room_id', r.id).not('file_path', 'is', null).order('id'));
+    if (e1) return toast(e1.message);
+    const { data: gone, error } = await sb.from('rooms').delete().eq('id', r.id).select('id');
     if (error) return toast(error.message);
-    closeRoom(); loadRooms();
+    if (!gone.length) { toast('Could not delete this room'); return loadRooms(); }
+    if (state.roomId === r.id) closeRoom();
+    loadRooms();
+    // Files go last, once the room is confirmed deleted. If anything above fails, nothing is lost.
+    for (let i = 0; i < data.length; i += PAGE) await sb.storage.from('attachments').remove(data.slice(i, i + PAGE).map(x => x.file_path));
   };
 }
 async function openRoom(id, hl) {
-  if (state.roomId !== id || hl) {
+  const moved = state.roomId !== id;
+  $('#empty').hidden = true; $('#room').hidden = false; $('#shell').classList.add('in-room');
+  if (moved || hl) {
+    stash();
+    if (moved) { state.roomId = id; state.msgs = []; }
     state.filter = 'all'; state.q = ''; state.sel = null; cancelEdit();
     $('#rsearch').value = ''; $('#rSearchWrap').hidden = true;
   }
-  if (state.roomId !== id) {
-    state.roomId = id; state.msgs = [];
+  if (moved) {
     history[history.state?.room ? 'replaceState' : 'pushState']({ room: id }, '');
   }
-  $('#empty').hidden = true; $('#room').hidden = false; $('#shell').classList.add('in-room');
   setHeader(); renderFilters(); renderRooms(); renderMsgs(true);
-  await loadMsgs(!hl);
+  if (await loadMsgs(!hl)) resumeEdit(id);
   if (hl) { const el = $(`.msg[data-id="${hl}"]`); if (el) { el.scrollIntoView({ block: 'center' }); el.classList.add('flash'); } }
 }
 function closeRoom() {
-  state.roomId = null; state.msgs = [];
+  stash(); state.roomId = null; state.msgs = []; cancelEdit();
   $('#room').hidden = true; $('#empty').hidden = false; $('#shell').classList.remove('in-room'); renderRooms();
 }
 window.addEventListener('popstate', () => { if (state.roomId && app.firstChild) closeRoom(); });
@@ -259,11 +279,18 @@ function renderFilters() {
 
 /* ---------- MESSAGES ---------- */
 async function loadMsgs(scroll) {
-  const id = state.roomId; if (!id) return;
-  const { data, error } = await sb.from('messages').select('*').eq('room_id', id).order('created_at', { ascending: true }).limit(1000);
-  if (error) return toast(error.message);
-  if (id !== state.roomId) return;
-  state.msgs = data; renderMsgs(scroll);
+  const id = state.roomId; if (!id) return false;
+  const seq = loadMsgs.seq = (loadMsgs.seq || 0) + 1;
+  const { data, error } = await fetchAll(() => sb.from('messages').select('*').eq('room_id', id).order('created_at', { ascending: true }).order('id', { ascending: true }));
+  if (error) { toast(error.message); return false; }
+  if (id !== state.roomId) return false;
+  if (seq < (loadMsgs.shown || 0)) return true; // a newer load is already on screen
+  loadMsgs.shown = seq;
+  // Keep anything sent after this load began, because the load may have missed it.
+  const got = new Set(data.map(m => m.id));
+  state.msgs = data.concat(state.msgs.filter(m => m.room_id === id && sentAt[m.id] >= seq && !got.has(m.id)));
+  renderMsgs(scroll);
+  return true;
 }
 function visible() {
   const q = state.q.toLowerCase(), f = state.filter;
@@ -314,9 +341,13 @@ async function msgClick(e) {
   state.sel = state.sel === m.id ? null : m.id; renderMsgs();
 }
 async function patch(m, p) {
+  const old = Object.fromEntries(Object.keys(p).map(k => [k, m[k]]));
   Object.assign(m, p); renderMsgs();
-  const { error } = await sb.from('messages').update(p).eq('id', m.id);
-  if (error) { toast(error.message); loadMsgs(); }
+  const { data, error } = await sb.from('messages').update(p).eq('id', m.id).select('id');
+  if (!error && data.length) return true;
+  Object.assign(m, old); renderMsgs();
+  toast(error ? error.message : 'Could not save. That message may have been deleted.'); loadMsgs();
+  return false;
 }
 async function act(a, m) {
   if (a === 'copy') {
@@ -324,47 +355,113 @@ async function act(a, m) {
     try { await navigator.clipboard.writeText(t); } catch { const x = document.createElement('textarea'); x.value = t; document.body.append(x); x.select(); document.execCommand('copy'); x.remove(); }
     state.sel = null; renderMsgs(); toast('Copied');
   } else if (a === 'edit') {
-    state.editing = m.id; state.sel = null; renderMsgs();
-    $('#editBar').hidden = false; const ta = $('#text'); ta.value = m.content; ta.focus(); ta.oninput();
+    state.sel = null; renderMsgs(); startEdit(m, m.content); $('#text').focus();
   } else if (a === 'pin') { state.sel = null; patch(m, { pinned: !m.pinned }); }
   else if (a === 'task') { state.sel = null; patch(m, { is_task: !m.is_task, task_done: false }); }
   else if (a === 'del') {
     if (!confirm('Delete this message?')) return;
     state.msgs = state.msgs.filter(x => x.id !== m.id); state.sel = null; renderMsgs();
-    const { error } = await sb.from('messages').delete().eq('id', m.id);
-    if (error) { toast(error.message); loadMsgs(); }
-    if (m.file_path) sb.storage.from('attachments').remove([m.file_path]);
+    const { data, error } = await sb.from('messages').delete().eq('id', m.id).select('id');
+    if (error) {
+      if (state.roomId === m.room_id && !state.msgs.find(x => x.id === m.id)) {
+        state.msgs.push(m); state.msgs.sort((a, b) => new Date(a.created_at) - new Date(b.created_at)); renderMsgs();
+      }
+      toast(error.message); loadMsgs(); return; // the message still exists, so its file must stay
+    }
+    if (!data.length) loadMsgs(); // nothing was deleted here, so leave the file alone
+    if (state.editing === m.id) keepEditText();
+    if (m.file_path && data.length) sb.storage.from('attachments').remove([m.file_path]);
   }
 }
-function cancelEdit() { state.editing = null; const b = $('#editBar'); if (b) { b.hidden = true; $('#text').value = ''; $('#text').style.height = 'auto'; } }
+
+/* ---------- MESSAGE BOX: drafts and edits ---------- */
+function setBox(t) {
+  const ta = $('#text'); ta.value = t; ta.style.height = 'auto';
+  if (t) ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
+}
+// Remember what is in the box before leaving a room.
+function stash() {
+  const id = state.roomId, ta = $('#text'); if (!id || !ta) return;
+  if (!state.editing) { drafts[id] = ta.value; return; }
+  const m = state.msgs.find(x => x.id === state.editing);
+  if (ta.value.trim() && ta.value !== m?.content) edits[id] = { id: state.editing, text: ta.value };
+}
+// Put unsaved text back in its own room, without replacing anything typed since.
+function restoreText(roomId, t) {
+  if (!t) return;
+  const open = state.roomId === roomId && !state.editing;
+  const cur = open ? $('#text').value : drafts[roomId];
+  const all = cur ? t + '\n' + cur : t;
+  if (open) setBox(all); else drafts[roomId] = all;
+}
+function startEdit(m, text) {
+  if (!state.editing) drafts[state.roomId] = $('#text').value;
+  state.editing = m.id; $('#editBar').hidden = false; setBox(text);
+}
+function cancelEdit() {
+  state.editing = null; const b = $('#editBar');
+  if (b) { b.hidden = true; setBox(drafts[state.roomId] || ''); }
+}
+// The message being edited is gone: keep the typed text as a normal draft.
+function keepEditText() { const t = $('#text').value; cancelEdit(); restoreText(state.roomId, t); }
+function resumeEdit(roomId) {
+  const e = edits[roomId]; if (!e || state.roomId !== roomId || state.editing) return;
+  delete edits[roomId];
+  const m = state.msgs.find(x => x.id === e.id);
+  if (m) startEdit(m, e.text); else restoreText(roomId, e.text);
+}
+
+/* ---------- SENDING ---------- */
+// Save a message to the given room, even if another room is open by the time it finishes.
+async function addMessage(roomId, fields) {
+  const { data, error } = await sb.from('messages').insert({ room_id: roomId, ...fields }).select().single();
+  if (error) { toast(error.message); return { error }; }
+  sentAt[data.id] = loadMsgs.seq || 0;
+  if (state.roomId === roomId) {
+    if (!state.msgs.find(x => x.id === data.id)) state.msgs.push(data);
+    renderMsgs(true);
+  }
+  return { data };
+}
 async function send() {
-  const t = $('#text').value.trim(); if (!t || !state.roomId) return;
+  const t = $('#text').value.trim(), roomId = state.roomId; if (!t || !roomId) return;
   if (state.editing) {
-    const m = state.msgs.find(x => x.id === state.editing);
-    if (m) await patch(m, { content: t, edited: true });
-    return cancelEdit();
+    const id = state.editing, m = state.msgs.find(x => x.id === id);
+    if (!m) { keepEditText(); return toast('That message was deleted. Your text is still here.'); }
+    const ok = await patch(m, { content: t, edited: true });
+    if (state.editing === id) { if (ok && $('#text').value.trim() === t) cancelEdit(); }
+    else if (ok) { if (edits[roomId]?.id === id && edits[roomId].text.trim() === t) delete edits[roomId]; }
+    else if (edits[roomId]?.id !== id) restoreText(roomId, t);
+    return;
   }
-  $('#text').value = ''; $('#text').style.height = 'auto';
-  const { data, error } = await sb.from('messages').insert({ room_id: state.roomId, type: 'text', content: t }).select().single();
-  if (error) { $('#text').value = t; return toast(error.message); }
-  if (!state.msgs.find(x => x.id === data.id)) state.msgs.push(data);
-  renderMsgs(true);
+  setBox('');
+  const { error } = await addMessage(roomId, { type: 'text', content: t });
+  if (error) restoreText(roomId, t);
 }
-async function upload(file, caption) {
-  if (!state.roomId) return;
-  if (file.size > 10 * 1048576) return toast('Max file size is 10 MB');
+// Returns true once the file and its message are both saved.
+async function upload(file, caption, roomId = state.roomId) {
+  if (!roomId) return false;
+  if (file.size > 10 * 1048576) { toast('Max file size is 10 MB'); return false; }
+  // Take the caption now, so text typed while the file uploads stays in the box.
+  let cap = caption ?? '';
+  if (caption === undefined && !state.editing) { cap = $('#text').value.trim(); setBox(''); }
+  const failed = () => { if (caption === undefined) restoreText(roomId, cap); return false; };
   toast('Uploading…');
-  const path = `${state.user.id}/${state.roomId}/${crypto.randomUUID()}-${file.name.replace(/[^\w.\-]+/g, '_')}`;
-  const { error } = await sb.storage.from('attachments').upload(path, file, { contentType: file.type || 'application/octet-stream' });
-  if (error) return toast(error.message);
-  const cap = caption ?? $('#text').value.trim(); if (caption === undefined && !state.editing) { $('#text').value = ''; }
-  const { data, error: e2 } = await sb.from('messages').insert({
-    room_id: state.roomId, type: file.type.startsWith('image/') ? 'image' : 'file', content: cap,
+  const path = `${state.user.id}/${roomId}/${crypto.randomUUID()}-${file.name.replace(/[^\w.\-]+/g, '_')}`;
+  // A dropped connection makes upload() throw instead of returning an error, so catch both.
+  const { error } = await sb.storage.from('attachments').upload(path, file, { contentType: file.type || 'application/octet-stream' }).catch(error => ({ error }));
+  if (error) { toast(error.message); return failed(); }
+  const { error: e2 } = await addMessage(roomId, {
+    type: file.type.startsWith('image/') ? 'image' : 'file', content: cap,
     file_path: path, file_name: file.name, file_type: file.type, file_size: file.size
-  }).select().single();
-  if (e2) return toast(e2.message);
-  if (!state.msgs.find(x => x.id === data.id)) state.msgs.push(data);
-  renderMsgs(true); toast('Uploaded');
+  });
+  if (e2) {
+    // Clean up only when a database rule refused the message (codes 23xxx and 42xxx).
+    // After a dropped connection the message may have been saved, so its file must stay.
+    if (/^(23|42)/.test(e2.code)) sb.storage.from('attachments').remove([path]);
+    return failed();
+  }
+  toast('Uploaded'); return true;
 }
 
 /* ---------- GLOBAL SEARCH ---------- */
@@ -409,13 +506,15 @@ async function handleShare() {
 
   const save = async id => {
     await openRoom(id);
-    if (files.length) { let first = true; for (const f of files) { await upload(f, first ? text : ''); first = false; } }
-    else {
-      const { data, error } = await sb.from('messages').insert({ room_id: id, type: 'text', content: text }).select().single();
-      if (error) return toast(error.message);
-      if (!state.msgs.find(x => x.id === data.id)) state.msgs.push(data);
-      renderMsgs(true); toast('Saved');
+    // The text goes with the first file that saves, or on its own if none does.
+    let left = text, failed = 0;
+    for (const f of files) { if (await upload(f, left, id)) left = ''; else failed++; }
+    if (left) {
+      const { error } = await addMessage(id, { type: 'text', content: left });
+      if (error) return restoreText(id, left);
+      toast('Saved');
     }
+    if (failed) toast(`${failed} of ${files.length} file${files.length > 1 ? 's' : ''} could not be saved (max 10 MB each)`);
   };
   const rs = [...state.rooms].sort((a, b) => (b.pinned - a.pinned) || (new Date(b.last_at) - new Date(a.last_at)));
   const m = modal(`<h3>Save to Solitude</h3>
@@ -443,7 +542,7 @@ async function start(user) {
   if (new URLSearchParams(location.search).has('share')) handleShare();
 }
 function stop() {
-  unsubscribe(); Object.assign(state, { user: null, rooms: [], roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
+  stash(); unsubscribe(); Object.assign(state, { user: null, rooms: [], roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
   showAuth();
 }
 sb.auth.onAuthStateChange((ev, s) => {
