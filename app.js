@@ -1,4 +1,10 @@
 /* ===================== SOLITUDE ===================== */
+if (!window.supabase || !window.SOLITUDE) { // part of the app did not download
+  document.getElementById('app').innerHTML = `<div class="authwrap"><div class="card"><h1>Solitude</h1>
+    <p class="muted">The app could not load fully. Check your connection and try again.</p>
+    <button class="btn block" onclick="location.reload()">Try again</button></div></div>`;
+  throw new Error('Solitude could not load all of its files');
+}
 const { SUPABASE_URL, SUPABASE_KEY } = window.SOLITUDE;
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -6,7 +12,24 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const URL_RE = /https?:\/\/[^\s<]+/i;
-const linkify = t => esc(t).replace(/https?:\/\/[^\s<]+/g, u => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+// Quotes, full stops and brackets that follow a link are not part of it. A bracket that was opened inside the link is.
+function trimLink(u) {
+  for (;;) {
+    const end = u.slice(-1), open = { ')': '(', ']': '[', '}': '{' }[end];
+    if (open ? u.split(end).length <= u.split(open).length : !/[.,;:!?'"‘’“”«»‹›…。，、！？；：।]/.test(end)) return u;
+    u = u.slice(0, -1);
+  }
+}
+function linkify(t) {
+  let html = '', at = 0;
+  for (const { 0: found, index } of t.matchAll(/https?:\/\/[^\s<>"“”«»]+/gi)) {
+    const u = trimLink(found);
+    if (/^https?:\/*$/i.test(u)) continue; // nothing after the https://
+    html += esc(t.slice(at, index)) + `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>`;
+    at = index + u.length;
+  }
+  return html + esc(t.slice(at));
+}
 const fmtT = d => new Date(d).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 const fmtD = d => new Date(d).toDateString() === new Date().toDateString() ? fmtT(d) : new Date(d).toLocaleDateString([], { day: 'numeric', month: 'short' });
 const fmtFull = d => new Date(d).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
@@ -14,7 +37,7 @@ const fmtSize = n => !n ? '' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n /
 const COLORS = ['#6c5ce7', '#e17055', '#00b894', '#0984e3', '#e84393', '#fdcb6e', '#636e72', '#d63031'];
 const ICONS = ['💬', '📝', '💡', '🔗', '📚', '💼', '🏠', '🎯', '🛒', '✈️', '🎵', '💰', '❤️', '🔬', '🎨', '⭐'];
 const app = $('#app');
-const state = { user: null, rooms: [], roomId: null, msgs: [], filter: 'all', q: '', gq: '', results: [], sel: null, editing: null, ch: null };
+const state = { user: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgsState: 'loading', msgs: [], filter: 'all', q: '', gq: '', results: [], sel: null, editing: null, ch: null };
 const urls = {};
 const drafts = {}, edits = {}; // unsent text and unfinished edits, kept per room id
 const sentAt = {}; // message id -> number of the latest load when it was sent
@@ -35,9 +58,16 @@ async function fetchAll(query) {
 let working = 0;
 async function busy(job) { working++; try { return await job(); } finally { working--; } }
 
+// Browsers word a lost connection differently, and none of them say it plainly.
+const noConnection = e => e?.name === 'AuthRetryableFetchError' || /failed to fetch|networkerror|load failed|network connection|internet connection/i.test(e?.message ?? e ?? '');
+const plain = t => noConnection(t) ? 'No connection. Please try again.' : t;
+// Without a login the server answers with an empty list, not an error. So when a list comes back empty,
+// check that the login was in place: it cannot be renewed while the connection is down.
+const loggedIn = async () => !!(await sb.auth.getSession()).data.session;
+
 function toast(t) {
   let el = $('#toast'); if (!el) { el = document.createElement('div'); el.id = 'toast'; document.body.append(el); }
-  el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2500);
+  el.textContent = plain(t); el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2500);
 }
 function modal(html) {
   const m = document.createElement('div'); m.className = 'modal';
@@ -121,7 +151,7 @@ function showAuth(mode = 'login') {
       : await sb.auth.signUp({ email: mail(u), password: p, options: { data: { username: u.toLowerCase() } } });
     btn.disabled = false;
     if (error) err.textContent = /registered|already/i.test(error.message) ? 'That username is taken.'
-      : /invalid login/i.test(error.message) ? 'Wrong username or password.' : error.message;
+      : /invalid login/i.test(error.message) ? 'Wrong username or password.' : plain(error.message);
   });
 }
 
@@ -175,18 +205,55 @@ function bind() {
 
 /* ---------- ROOMS ---------- */
 const roomOf = (id = state.roomId) => state.rooms.find(r => r.id === id);
-async function loadRooms() {
-  const { data, error } = await sb.from('rooms').select('*');
-  if (error) return toast(error.message);
-  state.rooms = data;
+// Some phones never report that they are back online, so keep trying while something is missing.
+function retryLater() {
+  clearTimeout(retryLater.t);
+  retryLater.t = setTimeout(() => {
+    if (state.roomsFailed) loadRooms(true);
+    if (state.msgsState === 'failed') loadMsgs(false, true);
+  }, 10e3);
+}
+async function loadRooms(quiet) {
+  const seq = loadRooms.seq = (loadRooms.seq || 0) + 1;
+  // Get each room with its newest message, so the preview always shows what is really there.
+  let { data, error } = await sb.from('rooms').select('*,messages(type,content,file_name)')
+    .order('created_at', { referencedTable: 'messages', ascending: false }).order('id', { referencedTable: 'messages', ascending: false })
+    .limit(1, { referencedTable: 'messages' });
+  // If the server cannot answer that, the preview saved with the room is the next best thing.
+  if (error && !noConnection(error)) ({ data, error } = await sb.from('rooms').select('*'));
+  if (!error && !data.length && !await loggedIn()) error = { message: 'Failed to fetch' };
+  if (!state.user) return false;
+  if (seq < (loadRooms.shown || 0)) return true; // a newer list is already on screen
+  if (error) { state.roomsFailed = true; renderRooms(); if (!quiet) toast(error.message); retryLater(); return false; }
+  loadRooms.shown = seq; state.roomsFailed = false;
+  state.rooms = data.map(({ messages, ...r }) => ({ ...r, preview: messages ? previewOf(messages[0]) : r.last_preview }));
   if (state.roomId) { roomOf() ? setHeader() : closeRoom(); }
   renderRooms();
+  const then = state.onRooms; state.onRooms = null; if (then) await then();
+  return true;
+}
+// The same text the database saves as last_preview when a message is sent.
+function previewOf(m) {
+  if (!m) return null;
+  const t = m.type === 'image' ? '🖼 ' + (m.content || m.file_name) : m.type === 'file' ? '📎 ' + m.file_name : m.content;
+  return [...t].slice(0, 80).join('');
+}
+// After an edit or a delete, bring the room list and the saved preview up to date. One at a time, so the last one wins.
+let previewJob = Promise.resolve();
+function refreshPreview(roomId) {
+  if (state.gq) globalSearch(state.gq);
+  return previewJob = previewJob.then(async () => {
+    if (!await loadRooms()) return;
+    const r = roomOf(roomId);
+    // If a message has arrived since, last_at has changed, nothing matches, and the newer preview stays.
+    if (r && r.preview !== r.last_preview) await sb.from('rooms').update({ last_preview: r.preview }).eq('id', r.id).eq('last_at', r.last_at);
+  }).catch(() => {}); // the list itself never relies on the saved preview
 }
 function roomRow(r, extra = '') {
   return `<button class="room ${r.id === state.roomId ? 'active' : ''}" data-room="${r.id}">
     <div class="avatar" style="background:${esc(r.color)}">${esc(r.icon)}</div>
     <div class="grow"><div class="rt"><b>${esc(r.name)}</b>${r.pinned ? '📌' : ''}<time>${fmtD(r.last_at)}</time></div>
-    <div class="prev">${esc(r.last_preview || 'No messages yet')}</div></div></button>`;
+    <div class="prev">${esc(r.preview || 'No messages yet')}</div></div></button>`;
 }
 function renderRooms() {
   const box = $('#roomList'); if (!box) return;
@@ -198,11 +265,13 @@ function renderRooms() {
         return `<button class="room" data-room="${r.id}" data-msg="${m.id}"><div class="avatar" style="background:${esc(r.color)}">${esc(r.icon)}</div>
         <div class="grow"><div class="rt"><b>${esc(r.name)}</b><time>${fmtD(m.created_at)}</time></div>
         <div class="prev">${esc(m.type === 'text' ? m.content : (m.file_name || '') + ' ' + m.content)}</div></div></button>`;
-      }).join('') : '') || '<div class="empty">No results.</div>';
+      }).join('') : '') || `<div class="empty">${state.searchFailed ? 'Could not search. Check your connection.' : 'No results.'}</div>`;
     return;
   }
   const rs = [...state.rooms].sort((a, b) => (b.pinned - a.pinned) || (new Date(b.last_at) - new Date(a.last_at)));
-  box.innerHTML = rs.length ? rs.map(roomRow).join('') : '<div class="empty">No rooms yet.<br>Tap ＋ to create one.</div>';
+  box.innerHTML = rs.length ? rs.map(roomRow).join('')
+    : state.roomsFailed ? '<div class="empty">Could not load your rooms.<br>They are safe and will show here when you are online.</div>'
+    : '<div class="empty">No rooms yet.<br>Tap ＋ to create one.</div>';
 }
 function roomForm(room) {
   let color = room?.color || COLORS[0], icon = room?.icon || ICONS[0];
@@ -256,7 +325,7 @@ async function openRoom(id, hl) {
   $('#empty').hidden = true; $('#room').hidden = false; $('#shell').classList.add('in-room');
   if (moved || hl) {
     stash();
-    if (moved) { state.roomId = id; state.msgs = []; }
+    if (moved) { state.roomId = id; state.msgs = []; state.msgsState = 'loading'; }
     state.filter = 'all'; state.q = ''; state.sel = null; cancelEdit();
     $('#rsearch').value = ''; $('#rSearchWrap').hidden = true;
   }
@@ -282,14 +351,19 @@ function renderFilters() {
 }
 
 /* ---------- MESSAGES ---------- */
-async function loadMsgs(scroll) {
+async function loadMsgs(scroll, quiet) {
   const id = state.roomId; if (!id) return false;
   const seq = loadMsgs.seq = (loadMsgs.seq || 0) + 1;
-  const { data, error } = await fetchAll(() => sb.from('messages').select('*').eq('room_id', id).order('created_at', { ascending: true }).order('id', { ascending: true }));
-  if (error) { toast(error.message); return false; }
+  let { data, error } = await fetchAll(() => sb.from('messages').select('*').eq('room_id', id).order('created_at', { ascending: true }).order('id', { ascending: true }));
+  if (!error && !data.length && !await loggedIn()) error = { message: 'Failed to fetch' };
   if (id !== state.roomId) return false;
+  if (error) {
+    if (!quiet) toast(error.message);
+    if (state.msgsState === 'loading') { state.msgsState = 'failed'; renderMsgs(); }
+    retryLater(); return false;
+  }
   if (seq < (loadMsgs.shown || 0)) return true; // a newer load is already on screen
-  loadMsgs.shown = seq;
+  loadMsgs.shown = seq; state.msgsState = 'ready';
   // Keep anything sent after this load began, because the load may have missed it.
   const got = new Set(data.map(m => m.id));
   state.msgs = data.concat(state.msgs.filter(m => m.room_id === id && sentAt[m.id] >= seq && !got.has(m.id)));
@@ -322,7 +396,7 @@ function renderMsgs(scroll) {
   const box = $('#msgs'); if (!box) return;
   const near = box.scrollHeight - box.scrollTop - box.clientHeight < 120, top = box.scrollTop, list = visible();
   box.innerHTML = list.length ? list.map(msgHtml).join('')
-    : `<div class="empty">${state.msgs.length ? 'Nothing matches.' : 'No messages yet. Write something below.'}</div>`;
+    : `<div class="empty">${state.msgs.length ? 'Nothing matches.' : { loading: 'Loading…', failed: 'Could not load this room.<br>Your messages are safe and will show here when you are online.', ready: 'No messages yet. Write something below.' }[state.msgsState]}</div>`;
   box.scrollTop = (scroll || near) ? box.scrollHeight : top;
   $$('#msgs img[data-path]').forEach(async i => { i.src = await signed(i.dataset.path); });
 }
@@ -348,7 +422,7 @@ async function patch(m, p) {
   const old = Object.fromEntries(Object.keys(p).map(k => [k, m[k]]));
   Object.assign(m, p); renderMsgs();
   const { data, error } = await sb.from('messages').update(p).eq('id', m.id).select('id');
-  if (!error && data.length) return true;
+  if (!error && data.length) { if ('content' in p) busy(() => refreshPreview(m.room_id)); return true; }
   Object.assign(m, old); renderMsgs();
   toast(error ? error.message : 'Could not save. That message may have been deleted.'); loadMsgs();
   return false;
@@ -374,6 +448,7 @@ async function act(a, m) {
     }
     if (!data.length) loadMsgs(); // nothing was deleted here, so leave the file alone
     if (state.editing === m.id) keepEditText();
+    busy(() => refreshPreview(m.room_id));
     if (m.file_path && data.length) await sb.storage.from('attachments').remove([m.file_path]);
   }
 }
@@ -474,10 +549,10 @@ async function globalSearch(q) {
   state.gq = q;
   if (!q) { state.results = []; return renderRooms(); }
   const s = q.replace(/[%,()*\\]/g, ' ').trim();
-  const { data } = await sb.from('messages').select('id,room_id,type,content,file_name,created_at')
+  const { data, error } = await sb.from('messages').select('id,room_id,type,content,file_name,created_at')
     .or(`content.ilike.%${s}%,file_name.ilike.%${s}%`).order('created_at', { ascending: false }).limit(50);
   if (state.gq !== q) return;
-  state.results = data || []; renderRooms();
+  state.results = data || []; state.searchFailed = !!error; renderRooms();
 }
 
 /* ---------- REALTIME SYNC ---------- */
@@ -488,6 +563,7 @@ function subscribe() {
     .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, p => {
       const rid = p.new?.room_id || p.old?.room_id;
       if (!rid || rid === state.roomId) loadMsgs();
+      if (p.eventType !== 'INSERT') loadRooms(); // the newest message may have been edited or deleted
     }).subscribe();
 }
 function unsubscribe() { if (state.ch) { sb.removeChannel(state.ch); state.ch = null; } }
@@ -608,11 +684,13 @@ checkForUpdate();
 
 /* ---------- BOOT ---------- */
 async function start(user) {
-  state.user = user; showApp(); await loadRooms(); subscribe(); await resumeAfterUpdate();
-  if (new URLSearchParams(location.search).has('share')) busy(handleShare);
+  state.user = user; showApp();
+  // These need the rooms, so without a connection they wait until the rooms have loaded.
+  state.onRooms = async () => { await resumeAfterUpdate(); if (new URLSearchParams(location.search).has('share')) busy(handleShare); };
+  subscribe(); await loadRooms();
 }
 function stop() {
-  stash(); unsubscribe(); Object.assign(state, { user: null, rooms: [], roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
+  stash(); unsubscribe(); Object.assign(state, { user: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
   showAuth();
 }
 sb.auth.onAuthStateChange((ev, s) => {
@@ -621,5 +699,31 @@ sb.auth.onAuthStateChange((ev, s) => {
     if (ev === 'SIGNED_OUT' && state.user) stop();
   }, 0);
 });
-sb.auth.getSession().then(({ data }) => { if (!data.session) showAuth(); else if (!state.user) start(data.session.user); });
+// Shown while the login cannot be checked, which needs a connection when the app was last used over an hour ago.
+function showWaiting() {
+  if (state.user || $('#af')) return;
+  if (!$('#waiting')) {
+    app.innerHTML = `<div class="authwrap" id="waiting"><div class="card"><h1>Solitude</h1><p role="status"></p>
+      <p class="muted">Your notes are safe. They will open as soon as you are connected.</p>
+      <button class="btn block" id="again">Try again</button></div></div>`;
+    $('#again').onclick = () => location.reload();
+  }
+  $('#waiting [role=status]').textContent = navigator.onLine ? 'Connecting…' : 'You are offline.';
+}
+async function boot() {
+  const slow = setTimeout(showWaiting, navigator.onLine ? 1500 : 300);
+  while (!state.user) {
+    const { data, error } = await sb.auth.getSession().catch(error => ({ data: {}, error }));
+    if (state.user) break;
+    if (data.session) { start(data.session.user); break; }
+    if (!noConnection(error)) { clearTimeout(slow); showAuth(); break; } // really logged out
+    showWaiting(); await new Promise(r => setTimeout(r, 5000));
+  }
+  clearTimeout(slow);
+}
+window.addEventListener('online', () => {
+  if (state.user) { loadRooms(); loadMsgs(); } else if ($('#waiting')) location.reload();
+});
+window.addEventListener('offline', () => { if ($('#waiting')) showWaiting(); });
+boot();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
