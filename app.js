@@ -226,7 +226,7 @@ function showApp() {
     <div class="who">@${esc(state.user.user_metadata?.username || '')}</div>
     <form class="composer" id="quick">
       <textarea id="qText" rows="1" placeholder="Quick thought, pick a room later…"></textarea>
-      <button class="ic send" title="Save to ${INBOX.name}">➤</button>
+      ${micButton}<button class="ic send" title="Save to ${INBOX.name}">➤</button>
     </form>
   </aside>
   <main class="chat">
@@ -242,7 +242,7 @@ function showApp() {
         <label class="ic" for="file" title="Attach">📎</label>
         <input type="file" id="file" hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip,.apk,application/vnd.android.package-archive,application/octet-stream">
         <textarea id="text" rows="1" placeholder="Write a message…"></textarea>
-        <button class="ic send" title="Send">➤</button>
+        ${micButton}<button class="ic send" title="Send">➤</button>
       </form>
     </section>
     <section id="today" hidden style="display:flex;flex-direction:column;min-height:0;flex:1">
@@ -282,10 +282,12 @@ function bind() {
     };
   }
   setBox(drafts[state.user.id] || '', $('#qText'));
+  $$('.mic').forEach(bindMic);
   $('#file').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) busy(() => upload(f)); };
   $('#cancelEdit').onclick = cancelEdit;
   const box = $('#msgs');
   box.onclick = e => busy(() => msgClick(e));
+  box.oninput = box.onchange = seekVoice;
   box.addEventListener('load', settle, true); box.addEventListener('error', photoFailed, true);
   // Scrolling up lets go of the newest message, and scrolling back down holds on to it again.
   box.onscroll = () => {
@@ -307,13 +309,14 @@ function retryLater() {
     if (state.roomsFailed) loadRooms(true);
     else if (state.tasksState === 'failed') loadTasks();
     if (state.msgsState === 'failed') loadMsgs(false, true);
+    sendWaiting();
   }, 10e3);
 }
 async function loadRooms(quiet) {
   loadTasks();
   const seq = loadRooms.seq = (loadRooms.seq || 0) + 1;
   // Get each room with its newest message, so the preview always shows what is really there.
-  let { data, error } = await sb.from('rooms').select('*,messages(id,type,content,file_name)')
+  let { data, error } = await sb.from('rooms').select('*,messages(id,type,content,file_name,file_path)')
     .order('created_at', { referencedTable: 'messages', ascending: false }).order('id', { referencedTable: 'messages', ascending: false })
     .limit(1, { referencedTable: 'messages' });
   // If the server cannot answer that, the preview saved with the room is the next best thing.
@@ -326,14 +329,14 @@ async function loadRooms(quiet) {
   state.rooms = data.filter(r => !gone.has(r.id)).map(({ messages, ...r }) => ({ ...r, newest: messages?.[0]?.id, preview: messages ? previewOf(messages[0]) : r.last_preview }));
   if (state.rooms.some(r => gone.has(r.newest))) setTimeout(loadRooms, 1000, true); // deleted while this was loading
   if (state.roomId) { roomOf() ? setHeader() : leaveRoom(); }
-  renderRooms(); renderToday();
+  renderRooms(); renderToday(); sendWaiting();
   const then = state.onRooms; state.onRooms = null; if (then) await then();
   return true;
 }
-// The same text the database saves as last_preview when a message is sent.
+// The same text the database saves as last_preview when a message is sent, except that a voice note is called one.
 function previewOf(m) {
   if (!m) return null;
-  const t = m.type === 'image' ? '🖼 ' + (m.content || m.file_name) : m.type === 'file' ? '📎 ' + m.file_name : m.content;
+  const t = m.type === 'image' ? '🖼 ' + (m.content || m.file_name) : m.type === 'file' ? fileLine(m) : m.content;
   return [...t].slice(0, 80).join('');
 }
 // After an edit or a delete, bring the room list and the saved preview up to date. One at a time, so the last one wins.
@@ -480,6 +483,7 @@ function roomMenu() {
     if (error) return toast(error.message);
     if (!gone.length) { toast('Could not delete this room'); return loadRooms(); }
     if (state.roomId === r.id) leaveRoom();
+    waiting.filter(n => n.room === r.id).forEach(forget);
     loadRooms();
     // Files go last, once the room is confirmed deleted. If anything above fails, nothing is lost.
     for (const part of inParts(data, PAGE)) {
@@ -508,7 +512,7 @@ async function openRoom(id, hl, fromToday) {
   if (el) { pin = hl; settle(); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 2500); }
 }
 function closeRoom() {
-  stash(); state.roomId = null; state.today = false; state.msgs = []; cancelEdit();
+  stopVoice(); stash(); state.roomId = null; state.today = false; state.msgs = []; cancelEdit();
   $('#today').hidden = $('#room').hidden = true; $('#empty').hidden = false; $('#shell').classList.remove('in-room'); renderRooms();
 }
 // The open room no longer exists.
@@ -518,7 +522,7 @@ function setHeader() {
   $('#rName').textContent = r.name; $('#rIcon').textContent = r.icon; $('#rIcon').style.background = r.color;
 }
 function renderFilters() {
-  const F = [['all', 'All'], ['tasks', 'Tasks'], ['links', 'Links'], ['images', 'Images'], ['docs', 'Docs/PDFs']];
+  const F = [['all', 'All'], ['tasks', 'Tasks'], ['links', 'Links'], ['images', 'Images'], ['voice', 'Voice'], ['docs', 'Docs/PDFs']];
   $('#filters').innerHTML = F.map(([k, l]) => `<button data-f="${k}" class="${state.filter === k ? 'on' : ''}">${l}</button>`).join('');
 }
 
@@ -549,7 +553,8 @@ function visible() {
     if (f === 'tasks' && !m.is_task) return false;
     if (f === 'links' && !linksIn(m.content || '').length) return false;
     if (f === 'images' && m.type !== 'image') return false;
-    if (f === 'docs' && m.type !== 'file') return false;
+    if (f === 'voice' && !voiceSecs(m)) return false;
+    if (f === 'docs' && (m.type !== 'file' || voiceSecs(m))) return false;
     return !q || (m.content || '').toLowerCase().includes(q) || (m.file_name || '').toLowerCase().includes(q);
   });
 }
@@ -558,7 +563,8 @@ function msgHtml(m) {
   const photo = m.type === 'image' && !unreadable.has(m.file_path);
   if (photo) body += `<img class="att" data-path="${esc(m.file_path)}" alt="${esc(m.file_name)}">`;
   else if (m.type === 'image') body += `<a class="file" href="#">🖼 <span>${esc(m.file_name)}</span><small>${fmtSize(m.file_size)}</small></a><div class="muted">This browser cannot show this photo. Tap it to download.</div>`;
-  if (m.type === 'file') body += `<a class="file" href="#">📄 <span>${esc(m.file_name)}</span><small>${fmtSize(m.file_size)}</small></a>`;
+  if (voiceSecs(m)) body += voiceHtml(m);
+  else if (m.type === 'file') body += `<a class="file" href="#">📄 <span>${esc(m.file_name)}</span><small>${fmtSize(m.file_size)}</small></a>`;
   if (m.content) body += `<div class="txt">${linkify(m.content)}</div>`;
   const move = `<button data-act="move">Move to room</button>`; // always in reach in the inbox
   const acts = state.sel === m.id ? `<div class="acts">${move}<button data-act="copy">Copy</button><button data-act="edit">Edit</button>${m.file_path ? '<button data-act="save">Download</button>' : ''}
@@ -580,14 +586,15 @@ function settle() {
 function renderMsgs(scroll) {
   const box = $('#msgs'); if (!box) return;
   const near = pin === 'end' || box.scrollHeight - box.scrollTop - box.clientHeight < 120, top = box.scrollTop, list = visible();
-  const html = list.length ? list.map(msgHtml).join('')
-    : `<div class="empty">${state.msgs.length ? 'Nothing matches.' : { loading: 'Loading…', failed: 'Could not load this room.<br>Your messages are safe and will show here when you are online.', ready: state.roomId === state.inbox ? 'Nothing to sort. Quick thoughts wait here until you pick a room.' : 'No messages yet. Write something below.' }[state.msgsState]}</div>`;
+  const unsaved = waitingHere().map(waitingHtml).join('');
+  const html = (list.length ? list.map(msgHtml).join('') : unsaved && state.msgsState === 'ready' ? ''
+    : `<div class="empty">${state.msgs.length ? 'Nothing matches.' : { loading: 'Loading…', failed: 'Could not load this room.<br>Your messages are safe and will show here when you are online.', ready: state.roomId === state.inbox ? 'Nothing to sort. Quick thoughts wait here until you pick a room.' : 'No messages yet. Write something below.' }[state.msgsState]}</div>`) + unsaved;
   if (html !== box.shown) { // if nothing changed, leave the page alone, so selected text stays selected
     const loaded = new Map($$('img[src]', box).map(i => [i.dataset.path, i]));
     box.innerHTML = box.shown = html;
     $$('img[data-path]', box).forEach(i => { const same = loaded.get(i.dataset.path); if (same) i.replaceWith(same); });
   }
-  $$('img[data-path]:not([src])', box).forEach(showPhoto);
+  $$('img[data-path]:not([src])', box).forEach(showPhoto); showVoice();
   if (scroll || near && (!pin || pin === 'end')) pin = 'end';
   else if (pin === 'end') pin = null;
   if (pin) settle(); else { box.scrollTop = top; lastTop = box.scrollTop; }
@@ -657,6 +664,8 @@ async function openFile(m, save = !canShow(m)) {
   if (tab) w.location = url; else { const a = document.createElement('a'); a.href = url; a.download = m.file_name; a.click(); }
 }
 async function msgClick(e) {
+  if (e.target.closest('.voice')) { if (e.target.closest('button')) playVoice(e.target.closest('.voice').dataset.voice); return; }
+  if (e.target.closest('[data-wait]')) return waitingClick(e.target);
   const el = e.target.closest('.msg'); if (!el) return;
   const m = state.msgs.find(x => x.id === el.dataset.id); if (!m) return;
   if (e.target.closest('a:not(.file)')) return;
@@ -746,9 +755,9 @@ function resumeEdit(roomId) {
 
 /* ---------- SENDING ---------- */
 // Save a message to the given room, even if another room is open by the time it finishes.
-async function addMessage(roomId, fields) {
+async function addMessage(roomId, fields, quiet) {
   const { data, error } = await sb.from('messages').insert({ room_id: roomId, ...fields }).select().single();
-  if (error) { toast(error.message); return { error }; }
+  if (error) { if (!quiet) toast(error.message); return { error }; }
   sentAt[data.id] = loadMsgs.seq || 0;
   if (state.roomId === roomId) {
     if (!state.msgs.find(x => x.id === data.id)) state.msgs.push(data);
@@ -806,13 +815,235 @@ async function upload(file, caption, roomId = state.roomId) {
   toast('Uploaded'); return true;
 }
 
+/* ---------- VOICE NOTES (hold the microphone to record) ---------- */
+// A voice note is saved as an ordinary file, so the database needs nothing new and an older version of the app shows it as a file.
+// Its path ends in "voice-12s.webm", which marks it as a voice note and says that it is 12 seconds long.
+const voiceSecs = m => m.type === 'file' ? +(/\/voice-(\d+)s\.\w+$/.exec(m.file_path)?.[1] ?? 0) : 0;
+const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const fileLine = m => voiceSecs(m) ? `🎤 Voice note (${clock(voiceSecs(m))})` : '📎 ' + m.file_name;
+// WebM comes first, because iOS 26.0 and 26.1 cut the end off MP4 recordings (WebKit bug 299164). Older iPhones can record only MP4.
+const soundType = navigator.mediaDevices?.getUserMedia && window.MediaRecorder && ['audio/webm;codecs=opus', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t));
+const LONGEST_NOTE = 600; // seconds, which is about 2.5 MB, or 5 MB as MP4
+const HOLD = 'Hold the microphone while you speak, then let go to save.';
+const micButton = soundType ? `<button type="button" class="ic mic" title="Hold to record a voice note" aria-label="Hold to record a voice note"><svg viewBox="0 0 24 24"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-3.1A7 7 0 0 0 19 11z"/></svg></button>` : '';
+
+let hold = null; // the recording that is going on now
+function bindMic(mic) {
+  const form = mic.closest('form'), key = e => e.key === ' ' || e.key === 'Enter';
+  mic.addEventListener('touchstart', e => e.preventDefault(), { passive: false }); // or a long press selects text and opens menus
+  mic.oncontextmenu = e => e.preventDefault();
+  mic.onpointerdown = e => {
+    if (e.button || hold) return;
+    e.preventDefault(); mic.setPointerCapture(e.pointerId); record(form, e.pointerId, e.clientX);
+  };
+  mic.onkeydown = e => {
+    if (e.key === 'Escape') hold?.stop(true);
+    else if (key(e)) { e.preventDefault(); if (!hold && !e.repeat) record(form); }
+  };
+  mic.onkeyup = e => { if (key(e)) { e.preventDefault(); hold?.stop(); } };
+  mic.onblur = () => hold?.stop();
+}
+// These are on the window, so letting go is noticed wherever the finger is. Only sliding left and letting go there deletes;
+// anything else that ends the hold, such as a phone call, saves what was said.
+window.addEventListener('pointermove', e => { if (hold && hold.pointer === e.pointerId) hold.slide(e.clientX); });
+window.addEventListener('pointerup', e => { if (hold && hold.pointer === e.pointerId) hold.stop(hold.away); });
+window.addEventListener('pointercancel', e => { if (hold && hold.pointer === e.pointerId) hold.stop(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) hold?.stop(); });
+
+async function record(form, pointer, x) {
+  const user = state.user.id, room = form.id === 'quick' ? state.inbox : state.roomId;
+  const bar = document.createElement('div'); bar.className = 'rec'; bar.innerHTML = '<b></b><span class="grow">Starting…</span>';
+  const close = () => { bar.remove(); form.classList.remove('recording', 'away'); if (hold === h) hold = null; };
+  const h = hold = {
+    pointer, away: false, over: false, drop: false,
+    slide(to) { this.away = !!this.rec && to < x - 80; this.show(); },
+    show() {
+      form.classList.toggle('away', this.away);
+      if (this.rec) $('span', bar).textContent = this.away ? 'Let go to delete' : pointer === undefined ? 'Esc to delete' : '‹ Slide left to delete';
+    },
+    stop(drop) {
+      if (this.over) return;
+      this.over = true; this.drop = !!drop; close();
+      if (!this.rec) toast(HOLD, 4000); else if (this.rec.state !== 'inactive') this.rec.stop();
+    }
+  };
+  form.append(bar); form.classList.add('recording'); player.pause();
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } }); }
+  catch (e) {
+    h.over = true; close();
+    return toast({ NotAllowedError: 'Solitude may not use the microphone. Allow it in the settings of your browser or phone.', NotFoundError: 'No microphone was found.' }[e.name]
+      || 'Could not start the microphone. Another app may be using it.', 6000);
+  }
+  const free = () => stream.getTracks().forEach(t => t.stop());
+  if (h.over) { free(); return toast(HOLD, 4000); } // let go to answer the browser's question about the microphone
+  await busy(async () => {
+    const parts = [], awake = navigator.wakeLock?.request('screen').catch(() => {}); let from, timer; // or a long note ends when the screen goes dark
+    try {
+      const rec = h.rec = new MediaRecorder(stream, { mimeType: soundType, audioBitsPerSecond: /webm/.test(soundType) ? 32000 : 64000 });
+      const ended = new Promise(done => rec.onstop = done); // also when the phone takes the microphone away
+      rec.ondataavailable = e => parts.push(e.data);
+      rec.start(); from = performance.now();
+      bar.insertAdjacentHTML('afterbegin', '<i></i>'); h.show();
+      const tick = () => {
+        const secs = (performance.now() - from) / 1000; $('b', bar).textContent = clock(secs);
+        if (secs >= LONGEST_NOTE) { h.stop(); toast(`Voice notes can be up to ${LONGEST_NOTE / 60} minutes, so this one has ended.`, 5000); }
+      };
+      tick(); timer = setInterval(tick, 200);
+      await ended;
+    } catch { return toast('Could not record on this device.'); }
+    finally { clearInterval(timer); free(); close(); awake?.then(lock => lock?.release()); }
+    const secs = (performance.now() - from) / 1000, data = new Blob(parts, { type: soundType.split(';')[0] });
+    if (h.drop) return toast('Voice note deleted');
+    if (secs < .7) return toast(HOLD, 4000);
+    if (!data.size) return toast('Could not record on this device.');
+    const id = crypto.randomUUID(), ext = /webm/.test(soundType) ? 'webm' : 'm4a', at = new Date(Date.now() - new Date().getTimezoneOffset() * 60e3);
+    const note = { id, user, room, data, fields: {
+      type: 'file', content: '', file_path: `${user}/${room}/${id}/voice-${Math.max(1, Math.round(secs))}s.${ext}`,
+      file_name: `Voice note ${at.toISOString().slice(0, 16).replace('T', ' ').replace(':', '.')}.${ext}`, file_type: data.type, file_size: data.size
+    } };
+    note.kept = await Promise.race([keepNote(note), new Promise(r => setTimeout(r, 2000, false))]);
+    if (state.user?.id !== user) return; // logged out in the meantime, so it waits on this device
+    waiting.push(note); await sendNote(note);
+  });
+}
+
+// Voice notes that the server does not have yet. They are also kept on this device, so a lost connection or a closed app loses nothing.
+const waiting = [];
+function noteStore(mode, job) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('solitude-voice', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('notes', { keyPath: 'id' });
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result, t = db.transaction('notes', mode), r = job(t.objectStore('notes'));
+      t.oncomplete = () => { db.close(); resolve(r.result); };
+      t.onabort = () => { db.close(); reject(t.error); };
+    };
+  });
+}
+// The sound is stored as plain bytes, because some versions of Safari cannot store a Blob.
+async function keepNote({ id, user, room, fields, data }) {
+  try { const bytes = await data.arrayBuffer(); await noteStore('readwrite', s => s.put({ id, user, room, fields, bytes })); return true; } catch { return false; }
+}
+async function loadWaiting(user) {
+  const all = await noteStore('readonly', s => s.getAll()).catch(() => []);
+  if (state.user?.id !== user) return;
+  for (const { bytes, ...n } of all) if (n.user === user && !waiting.some(w => w.id === n.id)) waiting.push({ ...n, data: new Blob([bytes], { type: n.fields.file_type }), kept: true, failed: true });
+  renderMsgs(); sendWaiting();
+}
+function forget(note) {
+  const i = waiting.indexOf(note); if (i >= 0) waiting.splice(i, 1);
+  noteStore('readwrite', s => s.delete(note.id)).catch(() => {});
+}
+// Returns an error, or nothing once the note is saved. Trying again never saves it twice, because its id and path stay the same.
+async function saveNote(note) {
+  const { id, fields, data } = note, offline = { message: 'Failed to fetch' };
+  if (!await loggedIn()) return offline;
+  if (!note.uploaded) {
+    const { error } = await sb.storage.from('attachments').upload(fields.file_path, data, { contentType: fields.file_type }).catch(error => ({ error }));
+    if (error && error.status !== 409 && !/already exists/i.test(error.message)) return error; // that means an earlier try did arrive
+    note.uploaded = true;
+  }
+  const add = room => addMessage(room, { id, ...fields }, true);
+  let { error } = await add(note.room);
+  if (error?.code === '42501') { // the room has been deleted, or the inbox has not been made yet
+    if (!waiting.includes(note)) return; // deleted here, with its room
+    if (!await makeInbox()) return offline;
+    ({ error } = await add(state.inbox)); if (!error) note.room = state.inbox;
+  }
+  if (error?.code === '23505') { loadMsgs(); return; } // an earlier try did save it
+  return error;
+}
+async function sendNote(note, quiet) {
+  if (note.busy || !waiting.includes(note)) return;
+  note.busy = true; note.refused = false; if (!quiet) { note.failed = false; renderMsgs(true); }
+  const user = state.user, room = note.room, error = await saveNote(note).catch(e => e);
+  note.busy = false; if (!error) forget(note);
+  if (state.user !== user) return;
+  if (!error) {
+    const path = note.fields.file_path; sounds[path] = sounds[path] || URL.createObjectURL(note.data); // no need to download it here
+    renderMsgs();
+    if (note.room !== state.roomId || note.room !== room) toast(`Voice note saved to ${roomOf(note.room)?.name || INBOX.name}`);
+    return loadRooms(true);
+  }
+  note.failed = true; note.refused = !noConnection(error); renderMsgs();
+  if (!quiet) toast(note.refused ? `Could not save the voice note: ${error.message}`
+    : note.kept ? 'No connection. The voice note is kept on this device, and will be saved later.' : 'No connection. Keep Solitude open, and the voice note will be saved later.', 5000);
+  if (!note.refused) retryLater();
+}
+// Tries again by itself after a lost connection, but not after the server has refused a note.
+async function sendWaiting() {
+  for (const n of waiting.filter(n => n.failed && !n.refused)) await busy(() => sendNote(n, true));
+}
+const waitingHere = () => ['all', 'voice'].includes(state.filter) && !state.q ? waiting.filter(n => n.room === state.roomId && !state.msgs.some(m => m.id === n.id)) : [];
+const waitingHtml = n => `<div class="msg waiting" data-wait="${n.id}"><div class="bubble"><div class="mb">${voiceHtml({ id: n.id, ...n.fields })}
+  <div class="meta">${n.failed ? 'Not saved yet' : 'Saving…'}</div></div></div>${n.failed ? '<div class="acts"><button data-act="again">Try again</button><button data-act="drop" class="red">Delete</button></div>' : ''}</div>`;
+async function waitingClick(el) {
+  const note = waiting.find(n => n.id === el.closest('[data-wait]').dataset.wait), a = el.closest('[data-act]')?.dataset.act; if (!note || !a) return;
+  if (note.busy) return toast('Trying to save it now…');
+  if (a === 'again') return sendNote(note);
+  if (!confirm('Delete this voice note?')) return;
+  forget(note); renderMsgs();
+  // An earlier try may have been saved although its answer was lost. The file goes only once its message is surely gone.
+  const { error } = await sb.from('messages').delete().eq('id', note.id);
+  if (!error) await sb.storage.from('attachments').remove([note.fields.file_path]);
+}
+
+// One player for all voice notes, outside the message list, so drawing the list again does not interrupt it.
+const player = new Audio(), sounds = {}; // path -> the sound, once it has been downloaded
+let playing = null; // { id, at }: the voice note in the player, and where it should start
+player.ontimeupdate = player.onplay = player.onpause = () => showVoice();
+player.onended = () => { playing = null; showVoice(); };
+function stopVoice() { player.pause(); playing = null; }
+const voiceHtml = m => `<div class="voice" data-voice="${m.id}"><button type="button" aria-label="Play voice note"><svg class="go" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><svg class="stop" viewBox="0 0 24 24"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg></button>
+  <input type="range" min="0" max="${voiceSecs(m)}" step="0.1" value="0" aria-label="Position in the voice note"><small>${clock(voiceSecs(m))}</small></div>`;
+function showVoice() {
+  const all = $$('#msgs .voice');
+  if (playing && !all.some(v => v.dataset.voice === playing.id)) stopVoice(); // deleted, or in a room that was left
+  for (const v of all) {
+    const on = playing?.id === v.dataset.voice, bar = $('input', v), at = on ? player.currentTime || playing.at : 0, going = on && !player.paused;
+    v.classList.toggle('playing', going); $('button', v).setAttribute('aria-label', going ? 'Pause voice note' : 'Play voice note');
+    bar.value = at; $('small', v).textContent = clock(on ? at : bar.max);
+  }
+}
+async function playVoice(id, at = 0) {
+  if (playing?.id === id && player.src) return player.paused ? player.play().catch(() => {}) : player.pause();
+  const m = state.msgs.find(x => x.id === id), path = (m || waiting.find(n => n.id === id)?.fields)?.file_path; if (!path) return;
+  player.pause(); player.removeAttribute('src'); player.load(); // done during the tap, so that iPhones let the sound start after the download
+  const mine = playing = { id, at }; showVoice();
+  const url = await soundOf(path); if (playing !== mine) return;
+  if (!url) { stopVoice(); showVoice(); return toast('Could not load the voice note. Check your connection.'); }
+  player.src = url; player.currentTime = mine.at;
+  await player.play().catch(e => {
+    if (playing !== mine || e.name !== 'NotSupportedError') return; // otherwise it is ready, and the next tap plays it
+    stopVoice(); showVoice(); toast('This browser cannot play this voice note. You can still download it.', 5000);
+  });
+}
+async function soundOf(path) {
+  const own = waiting.find(n => n.fields.file_path === path)?.data;
+  try {
+    if (!sounds[path]) {
+      const u = own || await signed(path), r = own || u && await fetch(u); if (!own && !r?.ok) return '';
+      sounds[path] = URL.createObjectURL(own || await r.blob());
+    }
+    return sounds[path];
+  } catch { return ''; }
+}
+// Moving the slider of the note in the player jumps there. Moving another one's plays it from that point.
+function seekVoice(e) {
+  const id = e.target.closest('.voice')?.dataset.voice, at = +e.target.value; if (!id) return;
+  if (playing?.id === id) { playing.at = at; if (player.src) player.currentTime = at; }
+  else if (e.type === 'change') playVoice(id, at);
+}
+
 /* ---------- TODAY (open tasks from every room) ---------- */
 const TODAY_ICON = `<div class="avatar" style="background:#0984e3">☀️</div>`;
 let patching = 0; // changes to messages that are being saved now
 // state.tasks holds every open task, plus those ticked since Today was opened, so a wrong tap is easy to undo.
 async function loadTasks() {
   const user = state.user, seq = loadTasks.seq = (loadTasks.seq || 0) + 1; if (!user) return;
-  let { data, error } = await fetchAll(() => sb.from('messages').select('id,room_id,type,content,file_name,pinned,task_done,created_at')
+  let { data, error } = await fetchAll(() => sb.from('messages').select('id,room_id,type,content,file_name,file_path,pinned,task_done,created_at')
     .eq('is_task', true).eq('task_done', false).order('created_at', { ascending: true }).order('id', { ascending: true }));
   if (!error && !data.length && !await loggedIn()) error = { message: 'Failed to fetch' };
   // Leave out a list that may be out of date: a newer one is on screen, or a change was saved meanwhile, which loads the list again.
@@ -839,7 +1070,7 @@ function openToday() {
   renderToday(); loadTasks();
 }
 function taskHtml(t) {
-  const text = t.type === 'image' ? '🖼 ' + (t.content || t.file_name) : t.type === 'file' ? '📎 ' + t.file_name + (t.content ? '\n' + t.content : '') : t.content;
+  const text = t.type === 'image' ? '🖼 ' + (t.content || t.file_name) : t.type === 'file' ? fileLine(t) + (t.content ? '\n' + t.content : '') : t.content;
   return `<div class="task ${t.task_done ? 'done' : ''}" data-id="${t.id}"><label><input type="checkbox" class="chk" aria-label="Done" ${t.task_done ? 'checked' : ''}></label>
     <button title="Open in its room"><div class="txt">${esc(text)}</div><div class="muted">${t.pinned ? '📌 ' : ''}${fmtD(t.created_at)}</div></button></div>`;
 }
@@ -1076,18 +1307,18 @@ async function updateApp() {
   if (working) $('#upMsg', m).textContent = 'Waiting for your last change to finish saving…';
   while (working && m.isConnected) await new Promise(r => setTimeout(r, 200));
   if (!m.isConnected) return;
-  if (!keepText()) return stopped('Send or copy your unsent text first, then update.');
+  if (!keepText()) return stopped('Some of your text or voice notes are not saved yet. Save them first, then update.');
   location.reload();
 }
 // Unsent text is carried over an update or a refresh in sessionStorage, which only this tab can read.
 const KEPT = 'solitude-kept';
 let kept = null; try { kept = JSON.parse(sessionStorage.getItem(KEPT)); } catch { }
 Object.assign(drafts, kept?.drafts); Object.assign(edits, kept?.edits);
-// Returns false if there is unsent text and it could not be saved.
+// Returns false if something unsent could not be kept: text, or a voice note that is only in this page.
 function keepText() {
   const d = { ...drafts }, e = { ...edits }; stash(d, e);
-  try { sessionStorage.setItem(KEPT, JSON.stringify({ drafts: d, edits: e })); return true; }
-  catch { return !Object.keys(e).length && !Object.values(d).some(t => t.trim()); }
+  try { sessionStorage.setItem(KEPT, JSON.stringify({ drafts: d, edits: e })); return waiting.every(n => n.kept); }
+  catch { return waiting.every(n => n.kept) && !Object.keys(e).length && !Object.values(d).some(t => t.trim()); }
 }
 function leaving() {
   if (state.user || kept) keepText(); else try { sessionStorage.removeItem(KEPT); } catch { } // logged out: leave nothing behind
@@ -1113,10 +1344,11 @@ async function start(user) {
   state.inbox = inbox; showApp();
   // These need the rooms, so without a connection they wait until the rooms have loaded.
   state.onRooms = async () => { await reopenRoom(); if (new URLSearchParams(location.search).has('share')) busy(handleShare); };
-  subscribe(); await loadRooms();
+  subscribe(); loadWaiting(user.id); await loadRooms();
 }
 function stop() {
   stash(); unsubscribe(); setHere({}); kept = null; Object.assign(state, { user: null, inbox: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null, today: false, tasks: [], tasksState: 'loading' });
+  hold?.stop(); stopVoice(); waiting.length = 0; // unsaved voice notes stay on this device until this person is back
   showAuth();
 }
 sb.auth.onAuthStateChange((ev, s) => {
