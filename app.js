@@ -47,9 +47,9 @@ const fmtSize = n => n == null ? '' : n === 1 ? '1 byte' : n < 1024 ? n + ' byte
 const COLORS = ['#6c5ce7', '#e17055', '#00b894', '#0984e3', '#e84393', '#fdcb6e', '#636e72', '#d63031'];
 const ICONS = ['💬', '📝', '💡', '🔗', '📚', '💼', '🏠', '🎯', '🛒', '✈️', '🎵', '💰', '❤️', '🔬', '🎨', '⭐'];
 const app = $('#app');
-const state = { user: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgsState: 'loading', msgs: [], filter: 'all', q: '', gq: '', results: [], sel: null, editing: null, ch: null };
+const state = { user: null, inbox: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgsState: 'loading', msgs: [], filter: 'all', q: '', gq: '', results: [], sel: null, editing: null, ch: null };
 const urls = {};
-const drafts = {}, edits = {}; // unsent text and unfinished edits, kept per room id
+const drafts = {}, edits = {}; // unsent text and unfinished edits, kept per room id (and the quick box's text under the user's id)
 const sentAt = {}; // message id -> number of the latest load when it was sent
 const gone = new Set(); // ids that the server has said are deleted
 const PAGE = 500;
@@ -64,6 +64,8 @@ async function fetchAll(query) {
     if (data.length < PAGE) return { data: [...rows.values()] };
   }
 }
+
+const inParts = (list, size) => Array.from({ length: Math.ceil(list.length / size) }, (_, i) => list.slice(i * size, (i + 1) * size));
 
 // Count work that a reload would cut off, such as a send or an upload. The update button waits for it.
 let working = 0;
@@ -207,6 +209,10 @@ function showApp() {
     <div class="pad"><input id="gsearch" type="search" placeholder="Search all rooms…"></div>
     <div id="roomList" class="list"></div>
     <div class="who">@${esc(state.user.user_metadata?.username || '')}</div>
+    <form class="composer" id="quick">
+      <textarea id="qText" rows="1" placeholder="Quick thought, pick a room later…"></textarea>
+      <button class="ic send" title="Save to ${INBOX.name}">➤</button>
+    </form>
   </aside>
   <main class="chat">
     <div id="empty" class="empty">Select a room or create a new one.</div>
@@ -241,13 +247,16 @@ function bind() {
   $('#rsearch').oninput = e => { state.q = e.target.value.trim(); renderMsgs(); };
   $('#rMenu').onclick = roomMenu;
   $('#filters').onclick = e => { const b = e.target.closest('[data-f]'); if (!b) return; state.filter = b.dataset.f; state.sel = null; renderFilters(); renderMsgs(true); };
-  $('#composer').onsubmit = e => { e.preventDefault(); busy(send); };
-  const ta = $('#text');
-  ta.oninput = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; };
-  ta.onkeydown = e => {
-    if (e.isComposing || e.keyCode === 229) return; // Enter is choosing a word in a language input tool
-    if (e.key === 'Enter' && !e.shiftKey && matchMedia('(min-width:800px)').matches) { e.preventDefault(); busy(send); }
-  };
+  for (const [form, box, save] of [['#composer', '#text', send], ['#quick', '#qText', sendThought]]) {
+    const ta = $(box);
+    $(form).onsubmit = e => { e.preventDefault(); busy(save); };
+    ta.oninput = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; };
+    ta.onkeydown = e => {
+      if (e.isComposing || e.keyCode === 229) return; // Enter is choosing a word in a language input tool
+      if (e.key === 'Enter' && !e.shiftKey && matchMedia('(min-width:800px)').matches) { e.preventDefault(); busy(save); }
+    };
+  }
+  setBox(drafts[state.user.id] || '', $('#qText'));
   $('#file').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) busy(() => upload(f)); };
   $('#cancelEdit').onclick = cancelEdit;
   const box = $('#msgs');
@@ -315,8 +324,10 @@ function roomRow(r, extra = '') {
   return `<button class="room ${r.id === state.roomId ? 'active' : ''}" data-room="${r.id}">
     <div class="avatar" style="background:${esc(r.color)}">${esc(r.icon)}</div>
     <div class="grow"><div class="rt"><b>${esc(r.name)}</b>${r.pinned ? '📌' : ''}<time>${fmtD(r.last_at)}</time></div>
-    <div class="prev">${esc(r.preview || 'No messages yet')}</div></div></button>`;
+    <div class="prev">${esc(r.preview || (r.id === state.inbox ? 'Nothing to sort' : 'No messages yet'))}</div></div></button>`;
 }
+// The inbox first, then pinned rooms, then the newest.
+const sortedRooms = () => [...state.rooms].sort((a, b) => ((b.id === state.inbox) - (a.id === state.inbox)) || (b.pinned - a.pinned) || (new Date(b.last_at) - new Date(a.last_at)));
 function renderRooms() {
   const box = $('#roomList'); if (!box) return;
   if (state.gq) {
@@ -330,10 +341,10 @@ function renderRooms() {
       }).join('') : '') || `<div class="empty">${state.searchFailed ? 'Could not search. Check your connection.' : 'No results.'}</div>`;
     return;
   }
-  const rs = [...state.rooms].sort((a, b) => (b.pinned - a.pinned) || (new Date(b.last_at) - new Date(a.last_at)));
+  const rs = sortedRooms();
   box.innerHTML = rs.length ? rs.map(roomRow).join('')
     : state.roomsFailed ? '<div class="empty">Could not load your rooms.<br>They are safe and will show here when you are online.</div>'
-    : '<div class="empty">No rooms yet.<br>Tap ＋ to create one.</div>';
+    : '<div class="empty">No rooms yet.<br>Tap ＋ to create one, or write a quick thought below.</div>';
 }
 function roomForm(room) {
   let color = room?.color || COLORS[0], icon = room?.icon || ICONS[0];
@@ -364,7 +375,7 @@ function roomMenu() {
   const r = roomOf(); if (!r) return;
   const m = modal(`<h3>${esc(r.icon)} ${esc(r.name)}</h3>
     <button class="btn ghost block" id="m1">✏️ Rename / color / icon</button>
-    <button class="btn ghost block" id="m2">${r.pinned ? '📌 Unpin room' : '📌 Pin room'}</button>
+    <button class="btn ghost block" id="m2" ${r.id === state.inbox ? 'hidden' : ''}>${r.pinned ? '📌 Unpin room' : '📌 Pin room'}</button>
     <button class="btn danger block" id="m3">🗑 Delete room</button>`);
   $('#m1', m).onclick = () => { m.remove(); roomForm(r); };
   $('#m2', m).onclick = () => busy(async () => {
@@ -384,7 +395,13 @@ function roomMenu() {
     if (state.roomId === r.id) leaveRoom();
     loadRooms();
     // Files go last, once the room is confirmed deleted. If anything above fails, nothing is lost.
-    for (let i = 0; i < data.length; i += PAGE) await sb.storage.from('attachments').remove(data.slice(i, i + PAGE).map(x => x.file_path));
+    for (const part of inParts(data, PAGE)) {
+      // A message that was moved to another room in the meantime still exists, so its file must stay.
+      const checks = await Promise.all(inParts(part, 100).map(p => sb.from('messages').select('id').in('id', p.map(x => x.id))));
+      if (checks.some(c => c.error)) return; // cannot tell, so keep them
+      const moved = new Set(checks.flatMap(c => c.data.map(x => x.id))), files = part.filter(x => !moved.has(x.id)).map(x => x.file_path);
+      if (files.length) await sb.storage.from('attachments').remove(files);
+    }
   });
 }
 async function openRoom(id, hl) {
@@ -455,9 +472,10 @@ function msgHtml(m) {
   else if (m.type === 'image') body += `<a class="file" href="#">🖼 <span>${esc(m.file_name)}</span><small>${fmtSize(m.file_size)}</small></a><div class="muted">This browser cannot show this photo. Tap it to download.</div>`;
   if (m.type === 'file') body += `<a class="file" href="#">📄 <span>${esc(m.file_name)}</span><small>${fmtSize(m.file_size)}</small></a>`;
   if (m.content) body += `<div class="txt">${linkify(m.content)}</div>`;
-  const acts = state.sel === m.id ? `<div class="acts"><button data-act="copy">Copy</button><button data-act="edit">Edit</button>${m.file_path ? '<button data-act="save">Download</button>' : ''}
+  const move = `<button data-act="move">Move to room</button>`; // always in reach in the inbox
+  const acts = state.sel === m.id ? `<div class="acts">${move}<button data-act="copy">Copy</button><button data-act="edit">Edit</button>${m.file_path ? '<button data-act="save">Download</button>' : ''}
     <button data-act="pin">${m.pinned ? 'Unpin' : 'Pin'}</button><button data-act="task">${m.is_task ? 'Remove task' : 'Make task'}</button>
-    <button data-act="del" class="red">Delete</button></div>` : '';
+    <button data-act="del" class="red">Delete</button></div>` : m.room_id === state.inbox ? `<div class="acts">${move}</div>` : '';
   return `<div class="msg ${m.is_task && m.task_done ? 'done' : ''} ${m.pinned ? 'pinned' : ''}" data-id="${m.id}">
     <div class="bubble">${m.is_task ? `<input type="checkbox" class="chk" ${m.task_done ? 'checked' : ''}>` : ''}
     <div class="mb">${body}<div class="meta">${m.pinned ? '📌 ' : ''}${m.edited ? 'edited · ' : ''}${fmtFull(m.created_at)}</div></div></div>${acts}</div>`;
@@ -475,7 +493,7 @@ function renderMsgs(scroll) {
   const box = $('#msgs'); if (!box) return;
   const near = pin === 'end' || box.scrollHeight - box.scrollTop - box.clientHeight < 120, top = box.scrollTop, list = visible();
   const html = list.length ? list.map(msgHtml).join('')
-    : `<div class="empty">${state.msgs.length ? 'Nothing matches.' : { loading: 'Loading…', failed: 'Could not load this room.<br>Your messages are safe and will show here when you are online.', ready: 'No messages yet. Write something below.' }[state.msgsState]}</div>`;
+    : `<div class="empty">${state.msgs.length ? 'Nothing matches.' : { loading: 'Loading…', failed: 'Could not load this room.<br>Your messages are safe and will show here when you are online.', ready: state.roomId === state.inbox ? 'Nothing to sort. Quick thoughts wait here until you pick a room.' : 'No messages yet. Write something below.' }[state.msgsState]}</div>`;
   if (html !== box.shown) { // if nothing changed, leave the page alone, so selected text stays selected
     const loaded = new Map($$('img[src]', box).map(i => [i.dataset.path, i]));
     box.innerHTML = box.shown = html;
@@ -578,6 +596,7 @@ async function act(a, m) {
     state.sel = null; renderMsgs(); startEdit(m, m.content); $('#text').focus();
   } else if (a === 'save') { state.sel = null; renderMsgs(); await openFile(m, true);
   } else if (a === 'pin') { state.sel = null; await patch(m, { pinned: !m.pinned }); }
+  else if (a === 'move') { askMove(m); }
   else if (a === 'task') { state.sel = null; await patch(m, { is_task: !m.is_task, task_done: false }); }
   else if (a === 'del') {
     if (!confirm('Delete this message?')) return;
@@ -597,24 +616,25 @@ async function act(a, m) {
 }
 
 /* ---------- MESSAGE BOX: drafts and edits ---------- */
-function setBox(t) {
-  const ta = $('#text'); ta.value = t; ta.style.height = 'auto';
+function setBox(t, ta = $('#text')) {
+  ta.value = t; ta.style.height = 'auto';
   if (t) ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
 }
-// Remember what is in the box before leaving a room.
+// Remember what is in the boxes before leaving a room.
 function stash(drafts_ = drafts, edits_ = edits) {
+  if (state.user && $('#qText')) drafts_[state.user.id] = $('#qText').value;
   const id = state.roomId, ta = $('#text'); if (!id || !ta) return;
   if (!state.editing) { drafts_[id] = ta.value; return; }
   const m = state.msgs.find(x => x.id === state.editing);
   if ((ta.value.trim() || m && m.type !== 'text') && ta.value !== m?.content) edits_[id] = { id: state.editing, text: ta.value };
 }
-// Put unsaved text back in its own room, without replacing anything typed since.
-function restoreText(roomId, t) {
+// Put unsaved text back in its own room, or in the quick box if given the user's id, without replacing anything typed since.
+function restoreText(id, t) {
   if (!t) return;
-  const open = state.roomId === roomId && !state.editing;
-  const cur = open ? $('#text').value : drafts[roomId];
+  const box = id === state.user?.id ? $('#qText') : state.roomId === id && !state.editing ? $('#text') : null;
+  const cur = box ? box.value : drafts[id];
   const all = cur ? t + '\n' + cur : t;
-  if (open) setBox(all); else drafts[roomId] = all;
+  if (box) setBox(all, box); else drafts[id] = all;
 }
 function startEdit(m, text) {
   if (!state.editing) drafts[state.roomId] = $('#text').value;
@@ -655,7 +675,7 @@ async function send() {
   if (state.editing) {
     const id = state.editing, m = state.msgs.find(x => x.id === id);
     if (!t && m?.type === 'text') return toast('A message cannot be empty. You can delete it instead.');
-    if (!m) { keepEditText(); return toast('That message was deleted. Your text is still here.'); }
+    if (!m) { keepEditText(); return toast('That message is no longer in this room. Your text is still here.'); }
     const ok = await patch(m, { content: t, edited: true });
     if (state.editing === id) { if (ok && $('#text').value.trim() === t) cancelEdit(); }
     else if (ok) { if (edits[roomId]?.id === id && edits[roomId].text.trim() === t) delete edits[roomId]; }
@@ -694,6 +714,69 @@ async function upload(file, caption, roomId = state.roomId) {
   toast('Uploaded'); return true;
 }
 
+/* ---------- QUICK INBOX (write first, choose a room later) ---------- */
+// The inbox is an ordinary room, made when it is first needed. Its id is worked out from the user's id,
+// so every device finds the same one, and an older version of the app simply shows it as a room.
+const INBOX = { name: 'Quick inbox', color: COLORS[0], icon: '📥' };
+async function inboxId(userId) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('solitude-inbox:' + userId))).slice(0, 16);
+  h[6] = h[6] & 15 | 128; h[8] = h[8] & 63 | 128; // marks it as a made-up id (UUID version 8), which random ids never are
+  return [...h].map(b => b.toString(16).padStart(2, '0')).join('').replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+}
+// If it is there already, perhaps made by another device a moment ago, it is left exactly as it is.
+async function makeInbox() {
+  const { error } = await sb.from('rooms').upsert({ id: state.inbox, ...INBOX }, { onConflict: 'id', ignoreDuplicates: true });
+  if (error) toast(error.message);
+  return !error;
+}
+async function sendThought() {
+  const box = $('#qText'), t = box.value.trim(), uid = state.user.id, id = state.inbox; if (!t) return;
+  setBox('', box);
+  const add = () => addMessage(id, { type: 'text', content: t });
+  const makeAndAdd = async () => await makeInbox() ? add() : { error: true };
+  let { error } = await (roomOf(id) ? add() : makeAndAdd());
+  // Refused: the inbox was deleted on another device, and this one has not heard yet.
+  if (error?.code === '42501' && state.inbox === id) ({ error } = await makeAndAdd());
+  if (error) return restoreText(uid, t);
+  toast(`Saved to ${roomOf(id)?.name || INBOX.name}`); await loadRooms(true);
+}
+// Asks for a room, then calls pick with its id.
+function askRoom(top, rooms, pick) {
+  const m = modal(`${top}
+    <p class="lbl">Choose a room</p>
+    <div style="max-height:40dvh;overflow:auto;border:1px solid var(--line);border-radius:12px" ${rooms.length ? '' : 'hidden'}>${rooms.map(r => roomRow(r)).join('')}</div>
+    <button class="btn ghost block" id="shNew">＋ New room</button>
+    <button class="btn ghost block" id="shCancel">Cancel</button>`);
+  m.onclick = e => {
+    const b = e.target.closest('[data-room]'); if (b) { m.remove(); busy(() => pick(b.dataset.room)); }
+    else if (e.target === m || e.target.id === 'shCancel') m.remove();
+  };
+  $('#shNew', m).onclick = () => once($('#shNew', m), async () => {
+    const name = (prompt('Room name?') || '').trim(); if (!name) return;
+    if (name.length > 40) return toast('A room name can have up to 40 characters');
+    const { data, error } = await sb.from('rooms').insert({ name, color: COLORS[0], icon: ICONS[0] }).select().single();
+    if (error) return toast(error.message);
+    m.remove(); await loadRooms(); await pick(data.id);
+  });
+}
+function askMove(m) {
+  if (state.editing === m.id) return toast('Finish or cancel your edit first');
+  askRoom(`<h3>Move to a room</h3><div class="prev quote">${esc(m.content || m.file_name)}</div>`, sortedRooms().filter(r => r.id !== m.room_id), id => moveMsg(m, id));
+}
+// Only the message's room changes. Its date, pin, task, caption and file all stay as they are.
+async function moveMsg(m, to) {
+  const from = m.room_id;
+  const { data, error } = await sb.from('messages').update({ room_id: to }).eq('id', m.id).select('id');
+  if (error || !data.length) { toast(error && noConnection(error) ? error.message : 'Could not move. The message or the room may have been deleted.'); loadRooms(true); loadMsgs(); return; }
+  toast(`Moved to ${roomOf(to)?.name || 'the room'}`);
+  state.msgs = state.msgs.filter(x => x.id !== m.id); renderMsgs();
+  if (state.editing === m.id) keepEditText();
+  loadMsgs(false, true); // the new room may be open by now
+  // The database sets a room's date only for new messages, so bring it up to date if this one is newer.
+  await sb.from('rooms').update({ last_at: m.created_at, last_preview: previewOf(m) }).eq('id', to).lt('last_at', m.created_at);
+  await Promise.all([refreshPreview(from), refreshPreview(to)]);
+}
+
 /* ---------- GLOBAL SEARCH ---------- */
 async function globalSearch(q) {
   state.gq = q;
@@ -718,7 +801,10 @@ function subscribe() {
 // The server tells every open app about every delete, whoever made it, and gives only the id.
 // So act only on ids that are on this screen.
 function roomChanged(p) {
-  if (p.eventType === 'DELETE' && p.old?.id) { gone.add(p.old.id); if (!roomOf(p.old.id)) return; }
+  if (p.eventType === 'DELETE' && p.old?.id) {
+    if (p.old.id !== state.inbox) gone.add(p.old.id); // a deleted inbox can come back with the same id
+    if (!roomOf(p.old.id)) return;
+  }
   loadRooms();
 }
 function messageChanged(p) {
@@ -727,7 +813,7 @@ function messageChanged(p) {
     gone.add(id);
     if (state.msgs.some(m => m.id === id)) loadMsgs();
     if (state.results.some(m => m.id === id)) globalSearch(state.gq);
-  } else if (!p.new?.room_id || p.new.room_id === state.roomId) loadMsgs();
+  } else if (!p.new?.room_id || p.new.room_id === state.roomId || state.msgs.some(m => m.id === id)) loadMsgs(); // or it was moved out of the open room
   if (state.rooms.some(r => r.newest === id)) loadRooms(); // its preview may have changed
 }
 function unsubscribe() { if (state.ch) { sb.removeChannel(state.ch); state.ch = null; } }
@@ -750,6 +836,10 @@ async function handleShare() {
   if (!files.length && !text) return;
 
   const save = async id => {
+    if (id === state.inbox && !roomOf(id)) {
+      if (!await makeInbox()) return ask(); // nothing is saved yet, so offer the choice again
+      await loadRooms(true);
+    }
     await openRoom(id);
     // The text goes with the first file that saves, or on its own if none does.
     let left = text, failed = 0;
@@ -761,24 +851,14 @@ async function handleShare() {
     }
     if (failed) toast(`${failed} of ${files.length} file${files.length > 1 ? 's' : ''} could not be saved (max 10 MB each)`);
   };
-  const rs = [...state.rooms].sort((a, b) => (b.pinned - a.pinned) || (new Date(b.last_at) - new Date(a.last_at)));
-  const m = modal(`<h3>Save to Solitude</h3>
-    <p class="muted">${files.length ? files.length + ' file' + (files.length > 1 ? 's' : '') : ''}${files.length && text ? ' + ' : ''}${text ? 'text' : ''}</p>
-    ${text ? `<div class="prev" style="white-space:pre-wrap;max-height:80px;overflow:auto">${esc(text)}</div>` : ''}
-    <p class="lbl">Choose a room</p>
-    <div style="max-height:40dvh;overflow:auto;border:1px solid var(--line);border-radius:12px">${rs.map(roomRow).join('')}</div>
-    <button class="btn ghost block" id="shNew">＋ New room</button>
-    <button class="btn ghost block" id="shCancel">Cancel</button>`);
-  m.onclick = e => {
-    const b = e.target.closest('[data-room]'); if (b) { m.remove(); busy(() => save(b.dataset.room)); }
-    else if (e.target === m || e.target.id === 'shCancel') m.remove();
+  const ask = () => {
+    // The inbox is offered even before it has been made.
+    const inbox = roomOf(state.inbox) || { ...INBOX, id: state.inbox, last_at: new Date(), preview: 'Pick a room later' };
+    askRoom(`<h3>Save to Solitude</h3>
+      <p class="muted">${files.length ? files.length + ' file' + (files.length > 1 ? 's' : '') : ''}${files.length && text ? ' + ' : ''}${text ? 'text' : ''}</p>
+      ${text ? `<div class="prev quote">${esc(text)}</div>` : ''}`, [inbox, ...sortedRooms().filter(r => r !== inbox)], save);
   };
-  $('#shNew', m).onclick = () => once($('#shNew', m), async () => {
-    const name = (prompt('Room name?') || '').trim(); if (!name) return;
-    const { data, error } = await sb.from('rooms').insert({ name, color: COLORS[0], icon: ICONS[0] }).select().single();
-    if (error) return toast(error.message);
-    m.remove(); await loadRooms(); await save(data.id);
-  });
+  ask();
 }
 
 /* ---------- UPDATE BUTTON (shows when a newer version of the app has been released) ---------- */
@@ -873,13 +953,15 @@ checkForUpdate();
 
 /* ---------- BOOT ---------- */
 async function start(user) {
-  state.user = user; showApp();
+  state.user = user;
+  const inbox = await inboxId(user.id); if (state.user !== user) return; // logged out in the meantime
+  state.inbox = inbox; showApp();
   // These need the rooms, so without a connection they wait until the rooms have loaded.
   state.onRooms = async () => { await reopenRoom(); if (new URLSearchParams(location.search).has('share')) busy(handleShare); };
   subscribe(); await loadRooms();
 }
 function stop() {
-  stash(); unsubscribe(); setHere({}); Object.assign(state, { user: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
+  stash(); unsubscribe(); setHere({}); kept = null; Object.assign(state, { user: null, inbox: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
   showAuth();
 }
 sb.auth.onAuthStateChange((ev, s) => {
