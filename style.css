@@ -86,9 +86,21 @@ img.att{display:block;max-width:100%;max-height:260px;min-height:60px;border-rad
 .sheet{background:var(--panel);width:100%;max-width:420px;border-radius:20px 20px 0 0;padding:20px;display:flex;flex-direction:column;gap:10px;max-height:90dvh;overflow:auto}
 @media(min-width:800px){.sheet{border-radius:20px}}
 .lbl{font-size:13px;color:var(--muted)}
-.pick{display:flex;flex-wrap:wrap;gap:8px}
-.pick button{width:38px;height:38px;border-radius:10px;font-size:20px;background:var(--bg)}
-.pick button.on{outline:3px solid var(--accent)}
+.named{display:flex;gap:10px;align-items:center}
+.pick{display:grid;grid-template-columns:repeat(8,1fr);gap:6px}
+.pick button,.pick label{display:grid;place-items:center;height:38px;padding:0;border-radius:10px;font-size:22px;background:var(--bg);overflow:hidden}
+.pick .on{outline:3px solid var(--accent);outline-offset:-3px}
+.colors button,.colors label{height:32px}
+.colors .on{outline-color:var(--text);outline-offset:1px}
+.colors label{position:relative;color:#fff;text-shadow:0 0 3px #000;background:conic-gradient(#ff5e57,#ffc048,#0be881,#4bcffa,#575fcf,#ef5777,#ff5e57)}
+.colors label:has(:focus-visible){outline:2px solid var(--accent)}
+.colors input{position:absolute;inset:0;height:100%;padding:0;opacity:0;cursor:pointer}
+.jump{display:flex}
+.jump button{flex:1;height:36px;border-radius:10px;font-size:18px;padding:0}
+.jump button:hover{background:var(--bg)}
+.icons{position:relative;flex:1 1 250px;min-height:140px;overflow-y:auto;border:1px solid var(--line);border-radius:12px;padding:0 8px 8px}
+.icons .sec{position:sticky;top:0;z-index:1;background:var(--panel);margin:0 -8px}
+.icons>.pick:first-child{padding-top:8px}
 .row{display:flex;gap:8px;justify-content:flex-end;margin-top:6px}
 .sheet .btn.block{text-align:left}
 #toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:#222;color:#fff;padding:8px 16px;border-radius:99px;font-size:14px;z-index:20}
