@@ -85,7 +85,10 @@ self.addEventListener('fetch', e => {
 
   // Files in vendor/ have their version in the name and never change, so a saved copy is always right.
   if (url.pathname.includes('/vendor/')) {
-    e.respondWith(caches.match(req).then(saved => saved || fetch(req)));
+    e.respondWith(caches.match(req).then(saved => saved || fetch(req).then(res => {
+      if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
+      return res;
+    })));
     return;
   }
 

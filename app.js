@@ -11,7 +11,6 @@ const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const URL_RE = /https?:\/\/[^\s<]+/i;
 // Quotes, full stops and brackets that follow a link are not part of it. A bracket that was opened inside the link is.
 function trimLink(u) {
   for (;;) {
@@ -20,20 +19,31 @@ function trimLink(u) {
     u = u.slice(0, -1);
   }
 }
+// Every link in a text: where it starts, its text, and the address it opens.
+function linksIn(t) {
+  const found = [], re = /(?:https?:\/\/|www\.)[^\s<>"“”«»]+/gi;
+  for (let hit; hit = re.exec(t);) {
+    const { index } = hit, text = trimLink(hit[0]), www = /^www/i.test(text);
+    // Not links: "https://" on its own, "www.something" with no ending, and "www." in the middle of a word or an email address.
+    if (www ? !/^www\.[^.\/]+\.[^.\/]{2}/i.test(text) || /[\w@.\/-]/.test(t[index - 1] ?? '') : /^https?:\/*$/i.test(text)) {
+      re.lastIndex = index + 4; continue; // a real link may start inside it
+    }
+    found.push({ index, text, url: www ? 'https://' + text : text });
+  }
+  return found;
+}
 function linkify(t) {
   let html = '', at = 0;
-  for (const { 0: found, index } of t.matchAll(/https?:\/\/[^\s<>"“”«»]+/gi)) {
-    const u = trimLink(found);
-    if (/^https?:\/*$/i.test(u)) continue; // nothing after the https://
-    html += esc(t.slice(at, index)) + `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>`;
-    at = index + u.length;
+  for (const { index, text, url } of linksIn(t)) {
+    html += esc(t.slice(at, index)) + `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>`;
+    at = index + text.length;
   }
   return html + esc(t.slice(at));
 }
 const fmtT = d => new Date(d).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 const fmtD = d => new Date(d).toDateString() === new Date().toDateString() ? fmtT(d) : new Date(d).toLocaleDateString([], { day: 'numeric', month: 'short' });
 const fmtFull = d => new Date(d).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
-const fmtSize = n => !n ? '' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+const fmtSize = n => n == null ? '' : n === 1 ? '1 byte' : n < 1024 ? n + ' bytes' : n < 1023.5 * 1024 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 const COLORS = ['#6c5ce7', '#e17055', '#00b894', '#0984e3', '#e84393', '#fdcb6e', '#636e72', '#d63031'];
 const ICONS = ['💬', '📝', '💡', '🔗', '📚', '💼', '🏠', '🎯', '🛒', '✈️', '🎵', '💰', '❤️', '🔬', '🎨', '⭐'];
 const app = $('#app');
@@ -41,6 +51,7 @@ const state = { user: null, rooms: [], roomsFailed: false, onRooms: null, roomId
 const urls = {};
 const drafts = {}, edits = {}; // unsent text and unfinished edits, kept per room id
 const sentAt = {}; // message id -> number of the latest load when it was sent
+const gone = new Set(); // ids that the server has said are deleted
 const PAGE = 500;
 
 // The server returns a limited number of rows per request, so read page by page until there are no more.
@@ -57,6 +68,11 @@ async function fetchAll(query) {
 // Count work that a reload would cut off, such as a send or an upload. The update button waits for it.
 let working = 0;
 async function busy(job) { working++; try { return await job(); } finally { working--; } }
+// The same, but a second tap on the button does nothing until the first has finished.
+async function once(button, job) {
+  if (button.disabled) return;
+  button.disabled = true; try { return await busy(job); } finally { button.disabled = false; }
+}
 
 // Browsers word a lost connection differently, and none of them say it plainly.
 const noConnection = e => e?.name === 'AuthRetryableFetchError' || /failed to fetch|networkerror|load failed|network connection|internet connection/i.test(e?.message ?? e ?? '');
@@ -69,14 +85,43 @@ function toast(t) {
   let el = $('#toast'); if (!el) { el = document.createElement('div'); el.id = 'toast'; document.body.append(el); }
   el.textContent = plain(t); el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2500);
 }
+
+/* ---------- BACK AND FORWARD ---------- */
+// Each browser history entry says what it shows: { room } for a room, plus one of these for a pop-up:
+//   pop: a pop-up is open, so Back closes it and nothing else
+//   dup: the pop-up was closed another way, so this entry shows the same as the one before it, and Back skips it
+let here = history.state || {};
+function setHere(entry, how = 'replaceState', url) { here = entry; history[how](entry, '', url); }
+if (here.pop) setHere({ room: here.room, dup: true }); // the page was refreshed with a pop-up open
 function modal(html) {
   const m = document.createElement('div'); m.className = 'modal';
   m.innerHTML = `<div class="sheet">${html}</div>`;
   m.onclick = e => { if (e.target === m) m.remove(); };
-  document.body.append(m); return m;
+  m.remove = () => {
+    if (!m.isConnected) return;
+    Element.prototype.remove.call(m);
+    if (here.pop) setHere({ room: here.room, dup: true });
+  };
+  document.body.append(m);
+  setHere({ room: here.room, pop: true }, here.pop || here.dup ? 'replaceState' : 'pushState');
+  return m;
 }
+window.addEventListener('popstate', () => {
+  const left = here; here = history.state || {};
+  if (left.dup) { setHere({ room: left.room }); return history.back(); }
+  const open = $$('.modal');
+  if (open.length) {
+    open.forEach(m => m.remove());
+    if (left.pop) return setHere({ room: state.roomId ?? undefined }); // stay where the pop-up was opened
+  }
+  if (here.pop) setHere({ room: here.room, dup: true }); // Forward, to a pop-up that has closed
+  if (!state.user) return;
+  if (here.room && roomOf(here.room)) { if (here.room !== state.roomId) openRoom(here.room); }
+  else if (state.roomId) closeRoom();
+});
 
 /* ---------- INSTALL BUTTON (shows whenever app is not yet installed) ---------- */
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 let deferredInstall = null;
 let alreadyInstalled = false;
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
@@ -112,7 +157,6 @@ async function installApp() {
     syncInstall();
     return;
   }
-  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const m = modal(`<h3>Install Solitude</h3>
     ${isIOS
       ? `<p class="muted">1. Tap the <b>Share</b> button (<b>⍐</b>) in Safari's toolbar.<br>2. Scroll down and tap <b>Add to Home Screen</b>.</p>`
@@ -186,8 +230,11 @@ function showApp() {
 
 function bind() {
   $('#newRoom').onclick = () => roomForm();
-  $('#logout').onclick = () => sb.auth.signOut();
-  $('#back').onclick = () => history.state?.room ? history.back() : closeRoom();
+  $('#logout').onclick = () => busy(async () => {
+    const { error } = await sb.auth.signOut({ scope: 'local' }); // this device only
+    if (error) toast(error.message);
+  });
+  $('#back').onclick = () => here.room ? history.back() : closeRoom();
   let gt; $('#gsearch').oninput = e => { clearTimeout(gt); gt = setTimeout(() => globalSearch(e.target.value.trim()), 250); };
   $('#roomList').onclick = e => { const b = e.target.closest('[data-room]'); if (b) openRoom(b.dataset.room, b.dataset.msg); };
   $('#rSearchBtn').onclick = () => { const w = $('#rSearchWrap'); w.hidden = !w.hidden; if (!w.hidden) $('#rsearch').focus(); else { $('#rsearch').value = ''; state.q = ''; renderMsgs(); } };
@@ -197,10 +244,24 @@ function bind() {
   $('#composer').onsubmit = e => { e.preventDefault(); busy(send); };
   const ta = $('#text');
   ta.oninput = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; };
-  ta.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(min-width:800px)').matches) { e.preventDefault(); busy(send); } };
+  ta.onkeydown = e => {
+    if (e.isComposing || e.keyCode === 229) return; // Enter is choosing a word in a language input tool
+    if (e.key === 'Enter' && !e.shiftKey && matchMedia('(min-width:800px)').matches) { e.preventDefault(); busy(send); }
+  };
   $('#file').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) busy(() => upload(f)); };
   $('#cancelEdit').onclick = cancelEdit;
-  $('#msgs').onclick = e => busy(() => msgClick(e));
+  const box = $('#msgs');
+  box.onclick = e => busy(() => msgClick(e));
+  box.addEventListener('load', settle, true); box.addEventListener('error', photoFailed, true);
+  // Scrolling up lets go of the newest message, and scrolling back down holds on to it again.
+  box.onscroll = () => {
+    const top = box.scrollTop;
+    if (pin === 'end' && top < lastTop - 1) pin = null;
+    if (!pin && box.scrollHeight - top - box.clientHeight < 10) pin = 'end';
+    lastTop = top;
+  };
+  // A message that was opened from a search is held until the list is touched.
+  for (const ev of ['wheel', 'touchstart', 'mousedown', 'keydown']) box.addEventListener(ev, () => { if (pin !== 'end') pin = null; }, { passive: true });
 }
 
 /* ---------- ROOMS ---------- */
@@ -216,7 +277,7 @@ function retryLater() {
 async function loadRooms(quiet) {
   const seq = loadRooms.seq = (loadRooms.seq || 0) + 1;
   // Get each room with its newest message, so the preview always shows what is really there.
-  let { data, error } = await sb.from('rooms').select('*,messages(type,content,file_name)')
+  let { data, error } = await sb.from('rooms').select('*,messages(id,type,content,file_name)')
     .order('created_at', { referencedTable: 'messages', ascending: false }).order('id', { referencedTable: 'messages', ascending: false })
     .limit(1, { referencedTable: 'messages' });
   // If the server cannot answer that, the preview saved with the room is the next best thing.
@@ -226,8 +287,9 @@ async function loadRooms(quiet) {
   if (seq < (loadRooms.shown || 0)) return true; // a newer list is already on screen
   if (error) { state.roomsFailed = true; renderRooms(); if (!quiet) toast(error.message); retryLater(); return false; }
   loadRooms.shown = seq; state.roomsFailed = false;
-  state.rooms = data.map(({ messages, ...r }) => ({ ...r, preview: messages ? previewOf(messages[0]) : r.last_preview }));
-  if (state.roomId) { roomOf() ? setHeader() : closeRoom(); }
+  state.rooms = data.filter(r => !gone.has(r.id)).map(({ messages, ...r }) => ({ ...r, newest: messages?.[0]?.id, preview: messages ? previewOf(messages[0]) : r.last_preview }));
+  if (state.rooms.some(r => gone.has(r.newest))) setTimeout(loadRooms, 1000, true); // deleted while this was loading
+  if (state.roomId) { roomOf() ? setHeader() : leaveRoom(); }
   renderRooms();
   const then = state.onRooms; state.onRooms = null; if (then) await then();
   return true;
@@ -285,7 +347,7 @@ function roomForm(room) {
   $('#pColor', m).onclick = e => { if (e.target.dataset.v) { color = e.target.dataset.v; mark(); } };
   $('#pIcon', m).onclick = e => { if (e.target.dataset.v) { icon = e.target.dataset.v; mark(); } };
   $('#fCancel', m).onclick = () => m.remove();
-  $('#fSave', m).onclick = () => busy(async () => {
+  $('#fSave', m).onclick = () => once($('#fSave', m), async () => {
     const name = $('#fName', m).value.trim(); if (!name) return toast('Enter a room name');
     if (room) {
       const { error } = await sb.from('rooms').update({ name, color, icon }).eq('id', room.id);
@@ -305,7 +367,12 @@ function roomMenu() {
     <button class="btn ghost block" id="m2">${r.pinned ? '📌 Unpin room' : '📌 Pin room'}</button>
     <button class="btn danger block" id="m3">🗑 Delete room</button>`);
   $('#m1', m).onclick = () => { m.remove(); roomForm(r); };
-  $('#m2', m).onclick = () => busy(async () => { m.remove(); await sb.from('rooms').update({ pinned: !r.pinned }).eq('id', r.id); loadRooms(); });
+  $('#m2', m).onclick = () => busy(async () => {
+    m.remove();
+    const { data, error } = await sb.from('rooms').update({ pinned: !r.pinned }).eq('id', r.id).select('id');
+    if (error || !data.length) toast(error ? error.message : 'Could not change this room. It may have been deleted.');
+    loadRooms(true);
+  });
   $('#m3', m).onclick = () => busy(async () => {
     if (!confirm(`Delete "${r.name}" and everything in it?`)) return;
     m.remove();
@@ -314,7 +381,7 @@ function roomMenu() {
     const { data: gone, error } = await sb.from('rooms').delete().eq('id', r.id).select('id');
     if (error) return toast(error.message);
     if (!gone.length) { toast('Could not delete this room'); return loadRooms(); }
-    if (state.roomId === r.id) closeRoom();
+    if (state.roomId === r.id) leaveRoom();
     loadRooms();
     // Files go last, once the room is confirmed deleted. If anything above fails, nothing is lost.
     for (let i = 0; i < data.length; i += PAGE) await sb.storage.from('attachments').remove(data.slice(i, i + PAGE).map(x => x.file_path));
@@ -329,18 +396,18 @@ async function openRoom(id, hl) {
     state.filter = 'all'; state.q = ''; state.sel = null; cancelEdit();
     $('#rsearch').value = ''; $('#rSearchWrap').hidden = true;
   }
-  if (moved) {
-    history[history.state?.room ? 'replaceState' : 'pushState']({ room: id }, '');
-  }
+  if (moved) setHere(here.dup && here.room ? { room: id, dup: true } : { room: id }, here.room || here.dup ? 'replaceState' : 'pushState');
   setHeader(); renderFilters(); renderRooms(); renderMsgs(true);
   if (await loadMsgs(!hl)) resumeEdit(id);
-  if (hl) { const el = $(`.msg[data-id="${hl}"]`); if (el) { el.scrollIntoView({ block: 'center' }); el.classList.add('flash'); } }
+  const el = hl && $(`.msg[data-id="${hl}"]`);
+  if (el) { pin = hl; settle(); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 2500); }
 }
 function closeRoom() {
   stash(); state.roomId = null; state.msgs = []; cancelEdit();
   $('#room').hidden = true; $('#empty').hidden = false; $('#shell').classList.remove('in-room'); renderRooms();
 }
-window.addEventListener('popstate', () => { if (state.roomId && app.firstChild) closeRoom(); });
+// The open room no longer exists.
+function leaveRoom() { closeRoom(); if (here.room) history.back(); }
 function setHeader() {
   const r = roomOf(); if (!r) return;
   $('#rName').textContent = r.name; $('#rIcon').textContent = r.icon; $('#rIcon').style.background = r.color;
@@ -365,6 +432,7 @@ async function loadMsgs(scroll, quiet) {
   if (seq < (loadMsgs.shown || 0)) return true; // a newer load is already on screen
   loadMsgs.shown = seq; state.msgsState = 'ready';
   // Keep anything sent after this load began, because the load may have missed it.
+  data = data.filter(m => !gone.has(m.id));
   const got = new Set(data.map(m => m.id));
   state.msgs = data.concat(state.msgs.filter(m => m.room_id === id && sentAt[m.id] >= seq && !got.has(m.id)));
   renderMsgs(scroll);
@@ -374,7 +442,7 @@ function visible() {
   const q = state.q.toLowerCase(), f = state.filter;
   return state.msgs.filter(m => {
     if (f === 'tasks' && !m.is_task) return false;
-    if (f === 'links' && !URL_RE.test(m.content || '')) return false;
+    if (f === 'links' && !linksIn(m.content || '').length) return false;
     if (f === 'images' && m.type !== 'image') return false;
     if (f === 'docs' && m.type !== 'file') return false;
     return !q || (m.content || '').toLowerCase().includes(q) || (m.file_name || '').toLowerCase().includes(q);
@@ -382,32 +450,105 @@ function visible() {
 }
 function msgHtml(m) {
   let body = '';
-  if (m.type === 'image') body += `<img class="att" data-path="${esc(m.file_path)}" alt="${esc(m.file_name)}">`;
+  const photo = m.type === 'image' && !unreadable.has(m.file_path);
+  if (photo) body += `<img class="att" data-path="${esc(m.file_path)}" alt="${esc(m.file_name)}">`;
+  else if (m.type === 'image') body += `<a class="file" href="#">🖼 <span>${esc(m.file_name)}</span><small>${fmtSize(m.file_size)}</small></a><div class="muted">This browser cannot show this photo. Tap it to download.</div>`;
   if (m.type === 'file') body += `<a class="file" href="#">📄 <span>${esc(m.file_name)}</span><small>${fmtSize(m.file_size)}</small></a>`;
   if (m.content) body += `<div class="txt">${linkify(m.content)}</div>`;
-  const acts = state.sel === m.id ? `<div class="acts"><button data-act="copy">Copy</button><button data-act="edit">Edit</button>
+  const acts = state.sel === m.id ? `<div class="acts"><button data-act="copy">Copy</button><button data-act="edit">Edit</button>${m.file_path ? '<button data-act="save">Download</button>' : ''}
     <button data-act="pin">${m.pinned ? 'Unpin' : 'Pin'}</button><button data-act="task">${m.is_task ? 'Remove task' : 'Make task'}</button>
     <button data-act="del" class="red">Delete</button></div>` : '';
   return `<div class="msg ${m.is_task && m.task_done ? 'done' : ''} ${m.pinned ? 'pinned' : ''}" data-id="${m.id}">
     <div class="bubble">${m.is_task ? `<input type="checkbox" class="chk" ${m.task_done ? 'checked' : ''}>` : ''}
     <div class="mb">${body}<div class="meta">${m.pinned ? '📌 ' : ''}${m.edited ? 'edited · ' : ''}${fmtFull(m.created_at)}</div></div></div>${acts}</div>`;
 }
+// What the list stays on while photos load and change its height:
+// 'end' for the newest message, a message id after a search, or null once the person has scrolled away.
+let pin = null, lastTop = 0;
+function settle() {
+  const box = $('#msgs'); if (!box || !pin) return;
+  if (pin === 'end') box.scrollTop = box.scrollHeight;
+  else $(`.msg[data-id="${pin}"]`, box)?.scrollIntoView({ block: 'center' });
+  lastTop = box.scrollTop;
+}
 function renderMsgs(scroll) {
   const box = $('#msgs'); if (!box) return;
-  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 120, top = box.scrollTop, list = visible();
-  box.innerHTML = list.length ? list.map(msgHtml).join('')
+  const near = pin === 'end' || box.scrollHeight - box.scrollTop - box.clientHeight < 120, top = box.scrollTop, list = visible();
+  const html = list.length ? list.map(msgHtml).join('')
     : `<div class="empty">${state.msgs.length ? 'Nothing matches.' : { loading: 'Loading…', failed: 'Could not load this room.<br>Your messages are safe and will show here when you are online.', ready: 'No messages yet. Write something below.' }[state.msgsState]}</div>`;
-  box.scrollTop = (scroll || near) ? box.scrollHeight : top;
-  $$('#msgs img[data-path]').forEach(async i => { i.src = await signed(i.dataset.path); });
+  if (html !== box.shown) { // if nothing changed, leave the page alone, so selected text stays selected
+    const loaded = new Map($$('img[src]', box).map(i => [i.dataset.path, i]));
+    box.innerHTML = box.shown = html;
+    $$('img[data-path]', box).forEach(i => { const same = loaded.get(i.dataset.path); if (same) i.replaceWith(same); });
+  }
+  $$('img[data-path]:not([src])', box).forEach(showPhoto);
+  if (scroll || near && (!pin || pin === 'end')) pin = 'end';
+  else if (pin === 'end') pin = null;
+  if (pin) settle(); else { box.scrollTop = top; lastTop = box.scrollTop; }
 }
+
+/* ---------- PHOTOS AND FILES ---------- */
 async function signed(path) {
   const c = urls[path]; if (c && c.exp > Date.now()) return c.u;
   const { data } = await sb.storage.from('attachments').createSignedUrl(path, 3600);
   if (!data) return ''; urls[path] = { u: data.signedUrl, exp: Date.now() + 3000e3 }; return data.signedUrl;
 }
-async function openFile(m) {
-  const w = window.open('', '_blank'); const u = await signed(m.file_path);
-  if (u && w) w.location = u; else { w?.close(); toast('Could not open file'); }
+const readable = {}; // path -> a copy of a photo that this browser can show, when it cannot show the original
+const unreadable = new Set(); // paths of photos that cannot be shown here at all
+async function showPhoto(i) {
+  const u = readable[i.dataset.path] || await signed(i.dataset.path);
+  if (u && !i.src) i.src = u;
+}
+async function photoFailed(e) {
+  const i = e.target, path = i.dataset.path; if (!path) return;
+  i.removeAttribute('src'); delete urls[path]; // the next time the list is drawn, it is tried again
+  const name = i.alt; i.alt = 'Opening photo…';
+  const copy = await readablePhoto(path);
+  if (copy === null) { unreadable.add(path); return renderMsgs(); }
+  if (copy) readable[path] = readable[path] || URL.createObjectURL(copy);
+  i.alt = name; if (copy) $$('#msgs img[data-path]:not([src])').filter(x => x.dataset.path === path).forEach(showPhoto);
+}
+// Returns a copy that this browser can show, null if there is no way to show it, or undefined if it could not be downloaded.
+// Many iPhone and Samsung photos are HEIC, which only some browsers can show. The saved file is never changed.
+const opening = {};
+function readablePhoto(path) {
+  return opening[path] = opening[path] || (async () => {
+    try {
+      const u = await signed(path), r = u && await fetch(u); if (!r || !r.ok) return;
+      const file = await r.blob();
+      if (/^ftyp(he|mif1|msf1)/.test(await file.slice(4, 12).text())) return await convertHeic(file);
+      return await createImageBitmap(file).then(() => file, () => null); // it may only have failed to download the first time
+    } catch { } finally { delete opening[path]; }
+  })();
+}
+let heicWorker = null, heicCount = 0;
+function convertHeic(file) {
+  const w = heicWorker = heicWorker || new Worker('heic-worker.js'), id = ++heicCount;
+  return new Promise(resolve => {
+    const done = result => { w.removeEventListener('message', got); w.removeEventListener('error', failed); resolve(result); };
+    const got = ({ data }) => { if (data.id === id) done(data.jpeg); };
+    const failed = e => { e.preventDefault(); heicWorker = null; done(undefined); }; // the converter could not be loaded, so try again later
+    w.addEventListener('message', got); w.addEventListener('error', failed);
+    w.postMessage({ id, file });
+  });
+}
+// Files that the browser can show open in a new tab. The others are downloaded under their own name.
+function canShow(m) {
+  const t = (m.file_type || '').toLowerCase();
+  if (t.startsWith('image/')) return !unreadable.has(m.file_path);
+  if (/^(audio|video)\//.test(t)) return !!document.createElement('video').canPlayType(t);
+  if (t === 'application/pdf') return navigator.pdfViewerEnabled !== false;
+  return /^(text\/(plain|markdown|css|javascript|xml)|application\/(json|javascript|xml))$/.test(t.split(';')[0]);
+}
+async function openFile(m, save = !canShow(m)) {
+  // A new tab has to be opened straight away, or the browser blocks it. Downloads need one only on iPhone and iPad.
+  const tab = !save || isIOS, w = tab && window.open('', '_blank'), failed = save ? 'Could not download file' : 'Could not open file';
+  if (tab && !w) return toast(failed);
+  if (save) delete urls[m.file_path]; // ask again, which also checks the connection and that the file is there
+  const u = !save && readable[m.file_path] || await signed(m.file_path);
+  if (!u) { if (w) w.close(); return toast(failed); }
+  const url = save ? `${u}&download=${encodeURIComponent(m.file_name)}` : u;
+  if (tab) w.location = url; else { const a = document.createElement('a'); a.href = url; a.download = m.file_name; a.click(); }
 }
 async function msgClick(e) {
   const el = e.target.closest('.msg'); if (!el) return;
@@ -416,6 +557,7 @@ async function msgClick(e) {
   if (e.target.classList.contains('chk')) return patch(m, { task_done: e.target.checked });
   if (e.target.closest('.file') || e.target.closest('img.att')) { e.preventDefault(); return openFile(m); }
   const b = e.target.closest('[data-act]'); if (b) return act(b.dataset.act, m);
+  const picked = getSelection(); if (!picked.isCollapsed && el.contains(picked.anchorNode)) return; // text was just selected
   state.sel = state.sel === m.id ? null : m.id; renderMsgs();
 }
 async function patch(m, p) {
@@ -434,6 +576,7 @@ async function act(a, m) {
     state.sel = null; renderMsgs(); toast('Copied');
   } else if (a === 'edit') {
     state.sel = null; renderMsgs(); startEdit(m, m.content); $('#text').focus();
+  } else if (a === 'save') { state.sel = null; renderMsgs(); await openFile(m, true);
   } else if (a === 'pin') { state.sel = null; await patch(m, { pinned: !m.pinned }); }
   else if (a === 'task') { state.sel = null; await patch(m, { is_task: !m.is_task, task_done: false }); }
   else if (a === 'del') {
@@ -459,11 +602,11 @@ function setBox(t) {
   if (t) ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
 }
 // Remember what is in the box before leaving a room.
-function stash() {
+function stash(drafts_ = drafts, edits_ = edits) {
   const id = state.roomId, ta = $('#text'); if (!id || !ta) return;
-  if (!state.editing) { drafts[id] = ta.value; return; }
+  if (!state.editing) { drafts_[id] = ta.value; return; }
   const m = state.msgs.find(x => x.id === state.editing);
-  if (ta.value.trim() && ta.value !== m?.content) edits[id] = { id: state.editing, text: ta.value };
+  if ((ta.value.trim() || m && m.type !== 'text') && ta.value !== m?.content) edits_[id] = { id: state.editing, text: ta.value };
 }
 // Put unsaved text back in its own room, without replacing anything typed since.
 function restoreText(roomId, t) {
@@ -476,6 +619,7 @@ function restoreText(roomId, t) {
 function startEdit(m, text) {
   if (!state.editing) drafts[state.roomId] = $('#text').value;
   state.editing = m.id; $('#editBar').hidden = false; setBox(text);
+  $('#editBar span').textContent = m.type === 'text' ? '✏️ Editing message' : '✏️ Editing caption (send it empty to remove it)';
 }
 function cancelEdit() {
   state.editing = null; const b = $('#editBar');
@@ -498,14 +642,19 @@ async function addMessage(roomId, fields) {
   sentAt[data.id] = loadMsgs.seq || 0;
   if (state.roomId === roomId) {
     if (!state.msgs.find(x => x.id === data.id)) state.msgs.push(data);
+    if (!visible().some(x => x.id === data.id)) { // a filter or search would hide what was just sent
+      state.filter = 'all'; state.q = ''; $('#rsearch').value = ''; renderFilters();
+    }
     renderMsgs(true);
   }
   return { data };
 }
 async function send() {
-  const t = $('#text').value.trim(), roomId = state.roomId; if (!t || !roomId) return;
+  const t = $('#text').value.trim(), roomId = state.roomId; if (!roomId) return;
+  if (!t && !state.editing) return;
   if (state.editing) {
     const id = state.editing, m = state.msgs.find(x => x.id === id);
+    if (!t && m?.type === 'text') return toast('A message cannot be empty. You can delete it instead.');
     if (!m) { keepEditText(); return toast('That message was deleted. Your text is still here.'); }
     const ok = await patch(m, { content: t, edited: true });
     if (state.editing === id) { if (ok && $('#text').value.trim() === t) cancelEdit(); }
@@ -525,14 +674,15 @@ async function upload(file, caption, roomId = state.roomId) {
   let cap = caption ?? '';
   if (caption === undefined && !state.editing) { cap = $('#text').value.trim(); setBox(''); }
   const failed = () => { if (caption === undefined) restoreText(roomId, cap); return false; };
+  const type = file.type || (/\.hei[cf]$/i.test(file.name) ? 'image/heic' : ''); // some browsers do not know HEIC
   toast('Uploading…');
-  const path = `${state.user.id}/${roomId}/${crypto.randomUUID()}-${file.name.replace(/[^\w.\-]+/g, '_')}`;
+  const path = `${state.user.id}/${roomId}/${crypto.randomUUID()}/${file.name.replace(/[^\w.\-]+/g, '_')}`;
   // A dropped connection makes upload() throw instead of returning an error, so catch both.
-  const { error } = await sb.storage.from('attachments').upload(path, file, { contentType: file.type || 'application/octet-stream' }).catch(error => ({ error }));
+  const { error } = await sb.storage.from('attachments').upload(path, file, { contentType: type || 'application/octet-stream' }).catch(error => ({ error }));
   if (error) { toast(error.message); return failed(); }
   const { error: e2 } = await addMessage(roomId, {
-    type: file.type.startsWith('image/') ? 'image' : 'file', content: cap,
-    file_path: path, file_name: file.name, file_type: file.type, file_size: file.size
+    type: type.startsWith('image/') ? 'image' : 'file', content: cap,
+    file_path: path, file_name: file.name, file_type: type, file_size: file.size
   });
   if (e2) {
     failed();
@@ -548,9 +698,12 @@ async function upload(file, caption, roomId = state.roomId) {
 async function globalSearch(q) {
   state.gq = q;
   if (!q) { state.results = []; return renderRooms(); }
-  const s = q.replace(/[%,()*\\]/g, ' ').trim();
+  // Search for exactly what was typed. "%" and "_" mean "anything" to the server unless escaped.
+  // "*" always does with ilike, so text with a "*" is matched as a pattern (imatch) instead.
+  const [how, text] = q.includes('*') ? ['imatch', q.replace(/[\\^$.|?*+()[\]{}]/g, '\\$&')] : ['ilike', `%${q.replace(/[\\%_]/g, '\\$&')}%`];
+  const match = `${how}."${text.replace(/[\\"]/g, '\\$&')}"`;
   const { data, error } = await sb.from('messages').select('id,room_id,type,content,file_name,created_at')
-    .or(`content.ilike.%${s}%,file_name.ilike.%${s}%`).order('created_at', { ascending: false }).limit(50);
+    .or(`content.${match},file_name.${match}`).order('created_at', { ascending: false }).limit(50);
   if (state.gq !== q) return;
   state.results = data || []; state.searchFailed = !!error; renderRooms();
 }
@@ -559,12 +712,23 @@ async function globalSearch(q) {
 function subscribe() {
   unsubscribe();
   state.ch = sb.channel('solitude-' + state.user.id)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms' }, () => loadRooms())
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, p => {
-      const rid = p.new?.room_id || p.old?.room_id;
-      if (!rid || rid === state.roomId) loadMsgs();
-      if (p.eventType !== 'INSERT') loadRooms(); // the newest message may have been edited or deleted
-    }).subscribe();
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms' }, roomChanged)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, messageChanged).subscribe();
+}
+// The server tells every open app about every delete, whoever made it, and gives only the id.
+// So act only on ids that are on this screen.
+function roomChanged(p) {
+  if (p.eventType === 'DELETE' && p.old?.id) { gone.add(p.old.id); if (!roomOf(p.old.id)) return; }
+  loadRooms();
+}
+function messageChanged(p) {
+  const id = p.new?.id ?? p.old?.id;
+  if (p.eventType === 'DELETE' && id) {
+    gone.add(id);
+    if (state.msgs.some(m => m.id === id)) loadMsgs();
+    if (state.results.some(m => m.id === id)) globalSearch(state.gq);
+  } else if (!p.new?.room_id || p.new.room_id === state.roomId) loadMsgs();
+  if (state.rooms.some(r => r.newest === id)) loadRooms(); // its preview may have changed
 }
 function unsubscribe() { if (state.ch) { sb.removeChannel(state.ch); state.ch = null; } }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && state.user) { loadRooms(); loadMsgs(); } });
@@ -572,7 +736,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && st
 /* ---------- SHARE TARGET (receive files/text from other apps) ---------- */
 const shareKey = k => new URL('_share/' + k, location.href).href;
 async function handleShare() {
-  history.replaceState({}, '', location.pathname);
+  setHere({}, 'replaceState', location.pathname);
   const c = await caches.open('solitude-share');
   const mr = await c.match(shareKey('meta')); if (!mr) return;
   const meta = await mr.json(), files = [];
@@ -609,7 +773,7 @@ async function handleShare() {
     const b = e.target.closest('[data-room]'); if (b) { m.remove(); busy(() => save(b.dataset.room)); }
     else if (e.target === m || e.target.id === 'shCancel') m.remove();
   };
-  $('#shNew', m).onclick = () => busy(async () => {
+  $('#shNew', m).onclick = () => once($('#shNew', m), async () => {
     const name = (prompt('Room name?') || '').trim(); if (!name) return;
     const { data, error } = await sb.from('rooms').insert({ name, color: COLORS[0], icon: ICONS[0] }).select().single();
     if (error) return toast(error.message);
@@ -662,21 +826,26 @@ async function updateApp() {
   if (!keepText()) return stopped('Send or copy your unsent text first, then update.');
   location.reload();
 }
-// Unsent text is carried over the reload in sessionStorage, which only this tab can read.
+// Unsent text is carried over an update or a refresh in sessionStorage, which only this tab can read.
 const KEPT = 'solitude-kept';
 let kept = null; try { kept = JSON.parse(sessionStorage.getItem(KEPT)); } catch { }
 Object.assign(drafts, kept?.drafts); Object.assign(edits, kept?.edits);
 // Returns false if there is unsent text and it could not be saved.
 function keepText() {
-  stash();
-  try { sessionStorage.setItem(KEPT, JSON.stringify({ room: state.roomId || kept?.room, drafts, edits })); return true; }
-  catch { return !Object.keys(edits).length && !Object.values(drafts).some(t => t.trim()); }
+  const d = { ...drafts }, e = { ...edits }; stash(d, e);
+  try { sessionStorage.setItem(KEPT, JSON.stringify({ drafts: d, edits: e })); return true; }
+  catch { return !Object.keys(e).length && !Object.values(d).some(t => t.trim()); }
 }
-// After an update, go back to the room that was open. Its text is already in drafts and edits.
-async function resumeAfterUpdate() {
-  if (!kept || !state.rooms.length) return; // if the rooms did not load, the saved copy stays
-  const { room } = kept; kept = null; sessionStorage.removeItem(KEPT);
-  if (roomOf(room)) await openRoom(room);
+function leaving() {
+  if (state.user || kept) keepText(); else try { sessionStorage.removeItem(KEPT); } catch { } // logged out: leave nothing behind
+}
+window.addEventListener('pagehide', leaving);
+document.addEventListener('visibilitychange', () => { if (document.hidden) leaving(); });
+// After an update or a refresh, go back to the room that was open. Its text is already in drafts and edits.
+async function reopenRoom() {
+  if (!state.rooms.length) return;
+  kept = null;
+  if (here.room) { if (roomOf(here.room)) await openRoom(here.room); else setHere({}); }
 }
 document.addEventListener('visibilitychange', checkForUpdate);
 setInterval(checkForUpdate, 15 * 60e3);
@@ -686,11 +855,11 @@ checkForUpdate();
 async function start(user) {
   state.user = user; showApp();
   // These need the rooms, so without a connection they wait until the rooms have loaded.
-  state.onRooms = async () => { await resumeAfterUpdate(); if (new URLSearchParams(location.search).has('share')) busy(handleShare); };
+  state.onRooms = async () => { await reopenRoom(); if (new URLSearchParams(location.search).has('share')) busy(handleShare); };
   subscribe(); await loadRooms();
 }
 function stop() {
-  stash(); unsubscribe(); Object.assign(state, { user: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
+  stash(); unsubscribe(); setHere({}); Object.assign(state, { user: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null });
   showAuth();
 }
 sb.auth.onAuthStateChange((ev, s) => {
