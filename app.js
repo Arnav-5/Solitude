@@ -108,9 +108,9 @@ function switchTo(entry) {
   setHere(open && here.dup ? { ...entry, dup: true } : entry, open || here.dup ? 'replaceState' : 'pushState');
 }
 if (here.pop) setHere({ ...place(here), dup: true }); // the page was refreshed with a pop-up open
-function modal(html) {
+function modal(html, look = 'sheet') {
   const m = document.createElement('div'); m.className = 'modal';
-  m.innerHTML = `<div class="sheet">${html}</div>`;
+  m.innerHTML = `<div class="${look}">${html}</div>`;
   m.onclick = e => { if (e.target === m) m.remove(); };
   m.remove = () => {
     if (!m.isConnected) return;
@@ -619,7 +619,7 @@ async function photoFailed(e) {
   const copy = await readablePhoto(path);
   if (copy === null) { unreadable.add(path); return renderMsgs(); }
   if (copy) readable[path] = readable[path] || URL.createObjectURL(copy);
-  i.alt = name; if (copy) $$('#msgs img[data-path]:not([src])').filter(x => x.dataset.path === path).forEach(showPhoto);
+  i.alt = name; if (copy) $$('img[data-path]:not([src])').filter(x => x.dataset.path === path).forEach(showPhoto); // in the list and in the viewer
 }
 // Returns a copy that this browser can show, null if there is no way to show it, or undefined if it could not be downloaded.
 // Many iPhone and Samsung photos are HEIC, which only some browsers can show. The saved file is never changed.
@@ -670,7 +670,8 @@ async function msgClick(e) {
   const m = state.msgs.find(x => x.id === el.dataset.id); if (!m) return;
   if (e.target.closest('a:not(.file)')) return;
   if (e.target.classList.contains('chk')) return patch(m, { task_done: e.target.checked });
-  if (e.target.closest('.file') || e.target.closest('img.att')) { e.preventDefault(); return openFile(m); }
+  if (e.target.closest('img.att')) return openPhotos(m);
+  if (e.target.closest('.file')) { e.preventDefault(); return openFile(m); }
   const b = e.target.closest('[data-act]'); if (b) return act(b.dataset.act, m);
   const picked = getSelection(); if (!picked.isCollapsed && el.contains(picked.anchorNode)) return; // text was just selected
   state.sel = state.sel === m.id ? null : m.id; renderMsgs();
@@ -712,6 +713,87 @@ async function act(a, m) {
     busy(() => refreshPreview(m.room_id));
     if (m.file_path && data.length) await sb.storage.from('attachments').remove([m.file_path]);
   }
+}
+
+/* ---------- PHOTO VIEWER (swipe through the photos in the list) ---------- */
+function openPhotos(m) {
+  const list = visible().filter(x => x.type === 'image' && !unreadable.has(x.file_path));
+  const v = modal(`<header class="bar"><span class="grow" id="phAt" role="status"></span>
+      <button class="ic" id="phSave" title="Download">⬇</button><button class="ic" id="phClose" title="Close">✕</button></header>
+    <div class="strip" tabindex="-1">${list.map(x => `<div class="slide"><p></p><img data-path="${esc(x.file_path)}" alt="${esc(x.file_name)}" draggable="false"></div>`).join('')}</div>
+    <button class="ic turn" id="phPrev" title="Previous photo">‹</button><button class="ic turn" id="phNext" title="Next photo">›</button>`, 'photos');
+  const strip = $('.strip', v), slides = $$('.slide', v), imgs = $$('img', strip);
+  const ready = img => img.parentNode.classList.contains('ready');
+  let at = -1, zoomed = null, pinch = null, tap = null; // zoomed: { img, by, width, height }, with the size it has when not zoomed
+
+  // The browser does the swiping itself. This follows it, and gets the photos on both sides ready.
+  const follow = () => {
+    const now = Math.min(Math.max(Math.round(strip.scrollLeft * list.length / strip.scrollWidth), 0), list.length - 1); // iPhones scroll past the ends for a moment
+    clearTimeout(follow.t); follow.t = setTimeout(() => { if (zoomed && zoomed.img !== imgs[at]) unzoom(); }, 200);
+    if (now === at) return;
+    at = now; $('#phAt', v).textContent = list.length > 1 ? `${at + 1} / ${list.length}` : '';
+    $('#phPrev', v).hidden = !at; $('#phNext', v).hidden = at === list.length - 1;
+    [at, at + 1, at - 1].forEach(load);
+  };
+  const go = i => { if (slides[i]) { strip.scrollLeft = slides[i].offsetLeft; follow(); strip.focus({ preventScroll: true }); } };
+  const say = (img, t) => $('p', img.parentNode).textContent = t;
+  const failed = img => { if (!img.src) say(img, unreadable.has(img.dataset.path) ? 'This browser cannot show this photo. You can download it.' : 'Could not load this photo. Tap to try again.'); };
+  const load = async i => {
+    const img = imgs[i]; if (!img || img.src) return;
+    say(img, 'Opening photo…'); await showPhoto(img); failed(img);
+  };
+  strip.addEventListener('load', e => e.target.parentNode.classList.add('ready'), true);
+  strip.addEventListener('error', async e => { say(e.target, 'Opening photo…'); await photoFailed(e); failed(e.target); }, true);
+  strip.onscroll = follow;
+
+  // Zooming makes the photo bigger than its slide, so the browser also does the moving around, and past the edge goes on to the next photo.
+  const unzoom = () => { const { img } = zoomed; img.style.width = img.style.height = ''; img.parentNode.classList.remove('zoomed'); zoomed = null; };
+  const spot = (img, x, y) => { const r = img.getBoundingClientRect(); return [(x - r.left) / r.width, (y - r.top) / r.height]; };
+  // Shows the photo `by` times its normal size, with the given spot of it at x, y on the screen.
+  const zoom = (img, by, [across, down], x, y) => {
+    if (zoomed && zoomed.img !== img) unzoom();
+    const { width, height } = zoomed || img.getBoundingClientRect(), slide = img.parentNode;
+    by = Math.min(by, Math.max(4, img.naturalWidth / width));
+    if (by <= 1) { if (zoomed) unzoom(); return; }
+    zoomed = { img, by, width, height };
+    slide.classList.add('zoomed'); img.style.width = width * by + 'px'; img.style.height = height * by + 'px';
+    const r = img.getBoundingClientRect();
+    slide.scrollLeft += r.left + across * r.width - x; slide.scrollTop += r.top + down * r.height - y;
+  };
+  const fingers = ({ touches: [a, b] }) => ({ apart: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1, x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 });
+  strip.addEventListener('touchstart', e => {
+    const img = imgs[at]; pinch = null;
+    if (e.touches.length !== 2 || !ready(img)) return;
+    if (e.cancelable) e.preventDefault();
+    const f = fingers(e); pinch = { img, by: zoomed?.img === img ? zoomed.by : 1, apart: f.apart, spot: spot(img, f.x, f.y) };
+  }, { passive: false });
+  strip.addEventListener('touchmove', e => {
+    if (!pinch || e.touches.length !== 2) return;
+    if (e.cancelable) e.preventDefault();
+    const f = fingers(e); zoom(pinch.img, pinch.by * f.apart / pinch.apart, pinch.spot, f.x, f.y);
+  }, { passive: false });
+  strip.onclick = e => {
+    const img = imgs[at]; if (!img.src) return load(at);
+    const twice = tap && e.timeStamp - tap.timeStamp < 350 && Math.hypot(e.clientX - tap.clientX, e.clientY - tap.clientY) < 40;
+    tap = twice ? null : e;
+    if (!twice || !ready(img)) return;
+    if (zoomed) return unzoom();
+    zoom(img, Math.max(2.5, strip.clientWidth / img.getBoundingClientRect().width), spot(img, e.clientX, e.clientY), e.clientX, e.clientY); // a long screenshot fills the width
+  };
+
+  v.onkeydown = e => {
+    if (e.key === 'Escape') v.remove(); else if (e.key === 'ArrowRight') go(at + 1); else if (e.key === 'ArrowLeft') go(at - 1); else return;
+    e.preventDefault();
+  };
+  $('#phPrev', v).onclick = () => go(at - 1); $('#phNext', v).onclick = () => go(at + 1);
+  $('#phClose', v).onclick = () => v.remove();
+  $('#phSave', v).onclick = () => busy(() => openFile(list[at], true));
+  const turned = () => { // the phone was turned, or the window changed size
+    if (!v.isConnected) return removeEventListener('resize', turned);
+    if (zoomed) unzoom(); go(at);
+  };
+  addEventListener('resize', turned);
+  go(list.indexOf(m));
 }
 
 /* ---------- MESSAGE BOX: drafts and edits ---------- */
@@ -1347,6 +1429,7 @@ async function start(user) {
   subscribe(); loadWaiting(user.id); await loadRooms();
 }
 function stop() {
+  $('.photos')?.parentNode.remove(); // no photo stays on screen after logging out
   stash(); unsubscribe(); setHere({}); kept = null; Object.assign(state, { user: null, inbox: null, rooms: [], roomsFailed: false, onRooms: null, roomId: null, msgs: [], gq: '', results: [], sel: null, editing: null, today: false, tasks: [], tasksState: 'loading' });
   hold?.stop(); stopVoice(); waiting.length = 0; // unsaved voice notes stay on this device until this person is back
   showAuth();
