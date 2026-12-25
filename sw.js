@@ -1,10 +1,14 @@
-const CACHE = 'solitude-v2';
-const ASSETS = [
+const CACHE = 'solitude-v3';
+// Everything the app needs to open without a connection.
+const NEEDED = [
   './',
-  './index.html',
   './style.css',
-  './app.js',
+  './vendor/supabase-2.45.4.js',
   './config.js',
+  './app.js'
+];
+const EXTRA = [
+  './index.html',
   './manifest.json',
   './favicon.png',
   './icon-180.png',
@@ -17,7 +21,12 @@ const shareKey = k => new URL('_share/' + k, self.registration.scope).href;
 self.addEventListener('install', e => {
   e.waitUntil(
     caches.open(CACHE)
-      .then(c => Promise.allSettled(ASSETS.map(url => c.add(url))))
+      .then(async c => {
+        // If a needed file fails, this version is not installed, and the last one stays with its saved copy.
+        const fresh = url => new Request(url, { cache: 'no-cache' });
+        await c.addAll(NEEDED.map(fresh));
+        await Promise.allSettled(EXTRA.map(url => c.add(fresh(url))));
+      })
       .then(() => self.skipWaiting())
   );
 });
@@ -74,6 +83,12 @@ self.addEventListener('fetch', e => {
 
   if (req.method !== 'GET' || url.origin !== self.location.origin) return;
 
+  // Files in vendor/ have their version in the name and never change, so a saved copy is always right.
+  if (url.pathname.includes('/vendor/')) {
+    e.respondWith(caches.match(req).then(saved => saved || fetch(req)));
+    return;
+  }
+
   e.respondWith(
     fetch(req)
       .then(res => {
@@ -83,6 +98,10 @@ self.addEventListener('fetch', e => {
         }
         return res;
       })
-      .catch(() => caches.match(req))
+      .catch(async () => {
+        const saved = await caches.open(CACHE);
+        // The page is the same whatever follows the "?", for example when something is shared to the app.
+        return await saved.match(req, { ignoreSearch: req.mode === 'navigate' }) || Response.error();
+      })
   );
 });
