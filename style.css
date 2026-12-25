@@ -65,6 +65,15 @@ img.att{display:block;max-width:100%;max-height:260px;min-height:60px;border-rad
 .acts button{background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:4px 12px;font-size:13px}
 .acts .red{color:#e74c3c}
 
+/* today */
+#tasks .sec{padding-top:14px;font-size:13px;text-transform:none;letter-spacing:0}
+.task{display:flex;background:var(--panel);border-bottom:1px solid var(--line)}
+.sec+.task{border-top:1px solid var(--line)}
+.task label{padding:11px 12px 11px 16px;cursor:pointer}
+.task .chk{display:block;width:24px;height:24px;margin:0}
+.task button{flex:1;min-width:0;padding:12px 12px 10px 0;text-align:left}
+.task .txt{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+
 /* composer */
 .editbar{display:flex;justify-content:space-between;padding:6px 14px;background:var(--hl);font-size:14px}
 .composer{display:flex;gap:6px;align-items:flex-end;padding:8px 10px;padding-bottom:max(8px,env(safe-area-inset-bottom));background:var(--panel);border-top:1px solid var(--line)}
