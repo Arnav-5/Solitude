@@ -53,6 +53,8 @@
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             "application/zip",
             "application/x-zip-compressed",
+            "application/vnd.android.package-archive",
+            "application/octet-stream",
             ".pdf",
             ".doc",
             ".docx",
@@ -62,7 +64,8 @@
             ".pptx",
             ".txt",
             ".csv",
-            ".zip"
+            ".zip",
+            ".apk"
           ]
         }
       ]
