@@ -81,9 +81,9 @@ const plain = t => noConnection(t) ? 'No connection. Please try again.' : t;
 // check that the login was in place: it cannot be renewed while the connection is down.
 const loggedIn = async () => !!(await sb.auth.getSession()).data.session;
 
-function toast(t) {
+function toast(t, ms = 2500) {
   let el = $('#toast'); if (!el) { el = document.createElement('div'); el.id = 'toast'; document.body.append(el); }
-  el.textContent = plain(t); el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2500);
+  el.textContent = plain(t); el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, ms);
 }
 
 /* ---------- BACK AND FORWARD ---------- */
@@ -785,7 +785,7 @@ async function handleShare() {
 // A new version is found by comparing the released files with the ones this page is running,
 // so a release needs no version number.
 const APP_FILES = [location.href.split('#')[0], 'config.js', 'style.css', 'app.js'];
-let running = null, checkAfter = 0;
+let running = null, later = null, checkAfter = 0;
 async function appFiles(cache) {
   const texts = await Promise.all(APP_FILES.map(async f => {
     const r = await fetch(f, { cache }); if (!r.ok) throw new Error(`${f}: ${r.status}`);
@@ -793,20 +793,40 @@ async function appFiles(cache) {
   }));
   return texts.join('\n');
 }
+// sw.js answers GET from its saved copies when there is no connection, but not HEAD, so this fails then.
+const reachServer = () => fetch('app.js', { method: 'HEAD', cache: 'no-store' });
 async function checkForUpdate() {
+  clearTimeout(checkForUpdate.t);
   try {
-    running = running ?? await appFiles('force-cache'); // the copies this page was loaded from
+    if (!running) { running = await appFiles('force-cache'); sayIfUpdated(); } // the copies this page was loaded from
     if (document.hidden || $('#update') || Date.now() < checkAfter) return;
     checkAfter = Date.now() + 60e3;
-    if (await appFiles('no-cache') !== running) showUpdate();
-  } catch { } // offline, so the next check tries again
+    await reachServer();
+    const latest = await appFiles('no-cache');
+    if (latest !== running && !(latest === later?.files && Date.now() < later.until)) showUpdate(latest);
+  } catch { // no connection, which is common just after a phone wakes up, so try again soon
+    checkAfter = 0; if (!document.hidden) checkForUpdate.t = setTimeout(checkForUpdate, 15e3);
+  }
 }
-function showUpdate() {
+// Opening the app loads the newest version without the button, so say when that has happened.
+function sayIfUpdated() {
+  let id = 0; for (let i = 0; i < running.length; i++) id = id * 31 + running.charCodeAt(i) | 0;
+  try {
+    const last = localStorage.getItem('solitude-version'); if (last === String(id)) return;
+    localStorage.setItem('solitude-version', id);
+    // Versions before this one saved no id, but a saved login shows that the app was used here before.
+    if (last || Object.keys(localStorage).some(k => /^sb-.+-auth-token$/.test(k))) toast('Solitude was updated ✓', 6000);
+  } catch { }
+}
+function showUpdate(latest) {
+  if ($('#update')) return;
   const el = document.createElement('div'); el.id = 'update';
   el.innerHTML = `<span class="grow" role="status">A new version of Solitude is ready.</span><button class="btn" id="upNow">Update</button><button class="ic" id="upLater" title="Later">✕</button>`;
   document.body.prepend(el); document.body.classList.add('has-update');
   $('#upNow').onclick = updateApp;
-  $('#upLater').onclick = () => { el.remove(); document.body.classList.remove('has-update'); checkAfter = Date.now() + 6 * 3600e3; };
+  $('#upLater').onclick = () => { // hides this version only, so the next release still shows
+    el.remove(); document.body.classList.remove('has-update'); later = { files: latest, until: Date.now() + 6 * 3600e3 };
+  };
 }
 async function updateApp() {
   if ($('.modal')) return; // another pop-up may hold shared files or a half-filled form
@@ -817,7 +837,7 @@ async function updateApp() {
   document.activeElement.blur(); if ($('#toast')) $('#toast').hidden = true;
   const stopped = t => { if (m.isConnected) { m.remove(); toast(t); } };
   try {
-    await fetch('app.js', { method: 'HEAD', cache: 'no-store' }); // sw.js answers GET from its cache when offline, but not HEAD
+    await reachServer();
     await appFiles('reload'); // replace the browser's old copies, or the reload could use them
   } catch { return stopped('Could not get the update. Check your connection and try again.'); }
   if (working) $('#upMsg', m).textContent = 'Waiting for your last change to finish saving…';
@@ -848,7 +868,7 @@ async function reopenRoom() {
   if (here.room) { if (roomOf(here.room)) await openRoom(here.room); else setHere({}); }
 }
 document.addEventListener('visibilitychange', checkForUpdate);
-setInterval(checkForUpdate, 15 * 60e3);
+setInterval(checkForUpdate, 5 * 60e3);
 checkForUpdate();
 
 /* ---------- BOOT ---------- */
