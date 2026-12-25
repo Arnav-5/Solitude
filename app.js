@@ -240,7 +240,7 @@ function showApp() {
       <div class="editbar" id="editBar" hidden><span>✏️ Editing message</span><button id="cancelEdit">✕</button></div>
       <form class="composer" id="composer">
         <label class="ic" for="file" title="Attach">📎</label>
-        <input type="file" id="file" hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip">
+        <input type="file" id="file" hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip,.apk,application/vnd.android.package-archive,application/octet-stream">
         <textarea id="text" rows="1" placeholder="Write a message…"></textarea>
         <button class="ic send" title="Send">➤</button>
       </form>
@@ -784,11 +784,13 @@ async function upload(file, caption, roomId = state.roomId) {
   let cap = caption ?? '';
   if (caption === undefined && !state.editing) { cap = $('#text').value.trim(); setBox(''); }
   const failed = () => { if (caption === undefined) restoreText(roomId, cap); return false; };
-  const type = file.type || (/\.hei[cf]$/i.test(file.name) ? 'image/heic' : ''); // some browsers do not know HEIC
+  // Browsers and other apps do not know every type. An APK often arrives as a zip or an unknown file, and phones need its real type to install it.
+  const type = /\.apk$/i.test(file.name) ? 'application/vnd.android.package-archive' : file.type || (/\.hei[cf]$/i.test(file.name) ? 'image/heic' : '');
+  const sent = type === file.type ? file : file.slice(0, file.size, type); // a file is stored under its own type, whatever contentType says
   toast('Uploading…');
   const path = `${state.user.id}/${roomId}/${crypto.randomUUID()}/${file.name.replace(/[^\w.\-]+/g, '_')}`;
   // A dropped connection makes upload() throw instead of returning an error, so catch both.
-  const { error } = await sb.storage.from('attachments').upload(path, file, { contentType: type || 'application/octet-stream' }).catch(error => ({ error }));
+  const { error } = await sb.storage.from('attachments').upload(path, sent, { contentType: type || 'application/octet-stream' }).catch(error => ({ error }));
   if (error) { toast(error.message); return failed(); }
   const { error: e2 } = await addMessage(roomId, {
     type: type.startsWith('image/') ? 'image' : 'file', content: cap,
